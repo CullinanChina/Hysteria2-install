@@ -90,43 +90,96 @@ def paint(text, color):
     return '\033[{}m{}\033[0m'.format(color, text) if COLOR else text
 
 
-def ask(prompt, default=''):
-    return input('  ' + paint(prompt.rstrip(), CYAN) + ' ').strip() or default
+def cells(text):
+    plain = re.sub(r'\033\[[0-9;]*m', '', text)
+    return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in plain)
 
 
-def confirm(question, default=False, danger=False):
-    hint = '[Y/n]' if default else '[y/N]'
-    label = paint(question, RED if danger else CYAN)
-    result = input('  {} {} '.format(label, paint(hint, YELLOW))).strip().lower()
-    return result != 'n' if default else result == 'y'
-
-
-def menu(title, rows, default='', danger='', status=''):
-    # 按终端列数居中，中文字符占两列。空行标记同一菜单内的分组。
-    width = min(48, max(12, shutil.get_terminal_size().columns - 4))
-    cells = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in title)
-    side = max(0, (width - cells - 4) // 2)
-    heading = '━' * side + '  ' + title + '  ' + '━' * max(0, width - cells - 4 - side)
-    rule = '  ' + paint('─' * width, DIM)
-    print('\n  ' + paint(heading if side else title, CYAN))
-    if status:
-        print('  ' + status)
-        print(rule)
+def panel(title, rows, status=None):
+    """按终端显示列宽对齐左右两栏，窄屏时将右栏折到下一行。"""
+    columns = shutil.get_terminal_size().columns
+    width = min(50, columns - 2)
+    framed = width >= 30
+    inset = '  ' if width >= 38 else ' '
+    inner = width - 2 - 2 * len(inset)
+    edge = paint('│', '36')
+    line = '─' * max(0, width - 2)
+    heading = ' Hysteria 2 '
+    tail = ' ' + title + ' '
+    space = width - 4 - cells(heading + tail)
+    print()
+    if framed and space >= 1:
+        print(paint('╭─', '36') + paint(heading, CYAN) + paint('─' * space, '36')
+              + paint(tail, '1') + paint('─╮', '36'))
+    elif framed:
+        print(paint('╭─', '36') + paint(tail, CYAN)
+              + paint('─' * (width - 3 - cells(tail)) + '╮', '36'))
     else:
-        print()
-    choices = []
-    for row in rows:
-        if row is None:
-            print(rule)
+        print(paint(title, CYAN))
+
+    def row(left, right=''):
+        if not framed:
+            print((left + '  ' + right).rstrip())
+            return
+        gap = inner - cells(left) - cells(right)
+        if left and right and gap < 1:
+            row(left)
+            row('', right)
+            return
+        print(edge + inset + left + ' ' * gap + right + inset + edge)
+
+    if status:
+        row(*status)
+        print(paint('├' + line + '┤', '36') if framed else '')
+    for entry in rows:
+        if entry is None:
+            row(paint('─' * inner, DIM))
+        else:
+            row(*entry)
+    if framed:
+        print(paint('╰' + line + '╯', '36'))
+
+
+def ask(prompt, default=''):
+    return input(paint('  › ', CYAN) + prompt.rstrip() + ' ').strip() or default
+
+
+def confirm(question, default=False, danger=False, options=None):
+    key = 'Y' if default else 'N'
+    if options:
+        rows = []
+        for letter, text in zip(('Y', 'N'), options):
+            badge = paint('默认', YELLOW) if letter == key else ''
+            rows.append((paint('[' + letter + '] ', GREEN) + text, badge))
+        panel(question, rows)
+    else:
+        print('  ' + paint(question, RED if danger else '1'))
+    hint = '[Y/N]  默认 ' + key + '：'
+    while True:
+        answer = ask(paint(hint, CYAN)).upper()
+        if not answer:
+            return default
+        if answer in ('Y', 'N'):
+            return answer == 'Y'
+        print('  ' + paint('请输入 Y 或 N，回车使用默认值。', YELLOW))
+
+
+def menu(title, rows, default='', danger='', status=None):
+    entries, choices = [], []
+    for item in rows:
+        if item is None:
+            entries.append(None)
             continue
-        key, label = row
+        key, label = item[:2]
         choices.append(key)
+        detail = item[2] if len(item) == 3 else ''
         if key == danger:
             label = paint(label, RED)
         if key == default:
-            label += paint('  (默认)', YELLOW)
-        print('   {}  {}'.format(paint(key + '.', GREEN), label))
-    print(rule)
+            detail = paint('默认', YELLOW)
+        shortcut = paint('[' + key + '] ', GREEN if key != '0' else '36')
+        entries.append((shortcut + label, detail))
+    panel(title, entries, status)
     prompt = '请输入选项 [{}-{}]：'.format(min(choices), max(choices))
     while True:
         answer = ask(prompt, default)
@@ -135,18 +188,20 @@ def menu(title, rows, default='', danger='', status=''):
         print('  ' + paint('选项无效，请重新输入。', YELLOW))
 
 
+def switch_status(enabled):
+    return paint('已开启', GREEN) if enabled else paint('已关闭', YELLOW)
+
+
 def service_status():
     if not BINARY.is_file():
-        return '服务  ' + paint('尚未安装', YELLOW)
-    running = active()
+        return ('服务  ' + paint('尚未安装', YELLOW), '')
+    state = paint('运行中', GREEN) if active() else paint('已停止', YELLOW)
     enabled = ok('systemctl', 'is-enabled', '--quiet', SERVICE)
-    state = paint('运行中', GREEN) if running else paint('已停止', YELLOW)
-    boot = paint('已开启', GREEN) if enabled else paint('已关闭', YELLOW)
-    return '服务  {}    自启  {}'.format(state, boot)
+    return ('服务  ' + state, '自启  ' + switch_status(enabled))
 
 
 def password():
-    value = getpass.getpass('  ' + paint('密码（回车随机生成）：', CYAN) + ' ')
+    value = getpass.getpass(paint('  › ', CYAN) + '密码（回车随机生成）： ')
     return value or secrets.token_hex(16)
 
 
@@ -259,7 +314,8 @@ def domain_name(value):
 
 
 def set_site(config):
-    site = ask('网站域名（回车使用 {}）：'.format(DEFAULT_SITE), DEFAULT_SITE)
+    print('  默认网站  ' + paint(DEFAULT_SITE, CYAN))
+    site = ask('网站域名（回车沿用默认值）：', DEFAULT_SITE)
     site = re.sub(r'^https://', '', site).rstrip('/')
     config['masquerade'] = {'type': 'proxy', 'proxy': {
         'url': 'https://' + domain_name(site), 'rewriteHost': True}}
@@ -275,6 +331,15 @@ def set_mode(config, enabled):
         config['outbounds'] = custom
     else:
         config.pop('outbounds', None)
+
+
+def choose_obfs(current=False):
+    print('\n  Salamander 会打乱数据包。')
+    print('  两端需使用相同的混淆密码。')
+    return confirm('启用混淆？', default=current, options=(
+        '开启，附带密码',
+        '关闭，链接更短',
+    ))
 
 
 def set_obfs(config, enabled):
@@ -347,7 +412,8 @@ def legacy_info(config):
             domain = domain or parse_qs(urlsplit(line).query).get('sni', [''])[0]
     if state.get('FIRSTPORT') and str(listen(config)[1]) == str(state.get('PORT')):
         old_span = (port(state['FIRSTPORT']), port(state['ENDPORT']))
-    meta = {'DOMAIN': domain, 'CERT_TYPE': state.get('CERT_TYPE'), 'IPS': previous}
+    meta = {'DOMAIN': domain, 'CERT_TYPE': state.get('CERT_TYPE'), 'IPS': previous,
+            'SHORT_LINK': state.get('SHORT_LINK') is True}
     if old_span and not listen(config)[2]:
         meta['legacy'] = [listen(config)[1], *old_span]
     return meta
@@ -395,7 +461,9 @@ def client_files(config, meta, cert_bytes):
         leaf = cert_bytes.decode().split('-----END CERTIFICATE-----')[0] + '-----END CERTIFICATE-----'
         pin = hashlib.sha256(ssl.PEM_cert_to_DER_cert(leaf)).hexdigest()
         tls['pinSHA256'] = pin
-        query.update(insecure='1', pinSHA256=pin)
+        query['insecure'] = '1'
+        if not meta.get('SHORT_LINK'):
+            query['pinSHA256'] = pin
     if key:
         query.update({'obfs': 'salamander', 'obfs-password': key})
     links, single, surge = [], [], []
@@ -535,11 +603,21 @@ def issue(domain):
     return home / (domain + '_ecc')
 
 
+def choose_short_link(config, current=False):
+    print('\n  ' + paint('自签证书', CYAN) + '  两种方式均加密。')
+    if config.get('obfs'):
+        print('  两种链接均保留混淆参数。')
+    return confirm('精简链接？', default=current, options=(
+        '精简版  ' + paint('不验证身份', YELLOW),
+        '完整版  核对指纹',
+    ))
+
+
 def choose_cert(config, meta, tmp):
     choice = menu('证书设置', [
         ('1', '自签证书'),
-        ('2', '使用 ACME 自动申请'),
-        ('3', '自定义证书路径'),
+        ('2', 'ACME 申请', '域名证书'),
+        ('3', '导入证书', '自定义路径'),
     ], default='1')
     if choice == '1':
         kind, domain = 'self', 'www.bing.com'
@@ -559,7 +637,8 @@ def choose_cert(config, meta, tmp):
         print('将复制证书和私钥到专用目录。外部证书续期后请重新导入。')
     else:
         raise ValueError('证书选项无效')
-    meta.update(DOMAIN=domain, CERT_TYPE=kind)
+    meta.update(DOMAIN=domain, CERT_TYPE=kind,
+                SHORT_LINK=kind == 'self' and choose_short_link(config))
     config['tls'] = {'cert': str(cert), 'key': str(key)}
 
 
@@ -803,7 +882,7 @@ def install_menu(tmp):
     fresh = not CONF.exists()
     if not fresh:
         choice = menu('检测到已有配置', [
-            ('1', '保留配置，仅更新内核'),
+            ('1', '仅更新内核'),
             ('2', '备份并重新配置'),
             None,
             ('3', '取消'),
@@ -821,7 +900,7 @@ def install_menu(tmp):
     pick_ports(config)
     config['auth'] = {'type': 'password', 'password': password()}
     set_site(config)
-    set_obfs(config, confirm('启用 Salamander 混淆？'))
+    set_obfs(config, choose_obfs())
     set_mode(config, confirm('优先使用 IPv4？', default=True))
     meta['IPS'] = choose_addresses([])
     choose_cert(config, meta, tmp)
@@ -829,17 +908,52 @@ def install_menu(tmp):
     show()
 
 
+def edit_share_links(config, meta):
+    if meta['CERT_TYPE'] != 'self':
+        print('  当前链接使用域名验证，已省略')
+        print('  insecure 和 pinSHA256。')
+        if config.get('obfs'):
+            print('  如需去掉混淆参数，请在菜单 4 → 5 关闭混淆。')
+        return
+    meta['SHORT_LINK'] = choose_short_link(config, meta.get('SHORT_LINK', False))
+    if not meta['IPS']:
+        meta['IPS'] = choose_addresses([])
+    files = client_files(config, meta, Path(config['tls']['cert']).read_bytes())
+    names = ('url.txt', 'url-nohop.txt')
+    with Transaction() as tx:
+        tx.save_dir(CLIENT)
+        tx.save(STATE, *(CLIENT / name for name in names))
+        directory(CLIENT)
+        for name in names:
+            write(CLIENT / name, files[name])
+        write(STATE, data_text(meta))
+    print('\n  ' + paint('分享链接已更新', GREEN))
+    print('  需要使用新格式时，请重新导入。')
+    print(files['url.txt'], end='')
+
+
 def edit(tmp):
     config, meta = load_existing()
+    obfs_enabled = bool(config.get('obfs'))
+    ipv4_first = any(x.get('name') == 'direct_v4_first' for x in config.get('outbounds', []))
+    _, number, span = listen(config)
+    port_label = str(number) + (' + 跳跃' if span else '')
+    kind = meta['CERT_TYPE']
+    cert = {'self': '自签证书', 'custom': '自定义', 'acme': 'ACME'}[kind]
+    link = '域名校验'
+    if kind == 'self':
+        link = '精简版' if meta['SHORT_LINK'] else '完整版'
     choice = menu('修改配置', [
-        ('1', '修改端口'),
+        ('1', '修改端口', paint(port_label, CYAN)),
         ('2', '修改密码'),
-        ('3', '更换证书'),
+        ('3', '更换证书', cert),
         ('4', '修改伪装网站'),
         None,
-        ('5', '切换 Salamander 混淆'),
-        ('6', '切换 IPv4 优先'),
+        ('5', '设置混淆', switch_status(obfs_enabled)),
+        ('6', '切换 IPv4 优先', switch_status(ipv4_first)),
+        None,
         ('7', '修改地址或重新生成配置'),
+        ('8', '分享链接格式', paint(link, CYAN)),
         None,
         ('0', '退出'),
     ])
@@ -852,12 +966,18 @@ def edit(tmp):
     elif choice == '4':
         set_site(config)
     elif choice == '5':
-        set_obfs(config, not config.get('obfs'))
+        enabled = choose_obfs(obfs_enabled)
+        if enabled == obfs_enabled:
+            print('  已保留当前混淆设置。')
+            return
+        set_obfs(config, enabled)
     elif choice == '6':
-        enabled = any(x.get('name') == 'direct_v4_first' for x in config.get('outbounds', []))
-        set_mode(config, not enabled)
+        set_mode(config, not ipv4_first)
     elif choice == '7':
         meta['IPS'] = choose_addresses(meta['IPS'])
+    elif choice == '8':
+        edit_share_links(config, meta)
+        return
     else:
         return
     apply_config(tmp, config, meta, new_cert=choice == '3')
@@ -866,11 +986,12 @@ def edit(tmp):
 
 def show():
     require((CLIENT / 'url.txt').is_file(), '缺少客户端配置，请选择修改配置 → 7 重新生成')
-    for name in ('url.txt', 'surge.txt'):
+    for name, label in (('url.txt', '节点分享链接'), ('surge.txt', 'Surge 节点')):
         path = CLIENT / name
         if path.is_file():
-            print(path, path.read_text(), sep='\n')
-    print('官方客户端和 Clash 配置目录', CLIENT)
+            print('\n  ' + paint(label, CYAN) + '  ' + paint(name, DIM))
+            print(path.read_text(), end='\n')
+    print('  配置目录  ' + paint(str(CLIENT), CYAN))
 
 
 def manage():
@@ -933,15 +1054,14 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('另一次管理操作正在运行')
-        action = menu('Hysteria 2 管理菜单', [
+        action = menu('管理菜单', [
             ('1', '安装或重新配置'),
             ('2', '卸载 Hysteria 2'),
             None,
             ('3', '服务管理'),
             ('4', '修改配置'),
-            ('5', '显示节点配置'),
-            None,
-            ('6', '更新 Hysteria 2 内核'),
+            ('5', '查看节点与分享链接'),
+            ('6', '仅更新内核'),
             None,
             ('0', '退出'),
         ], danger='2', status=service_status())
