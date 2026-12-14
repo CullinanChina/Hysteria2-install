@@ -48,6 +48,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
@@ -81,12 +82,71 @@ def ok(*args):
                stderr=subprocess.DEVNULL).returncode == 0
 
 
+COLOR = sys.stdout.isatty() and os.getenv('TERM') != 'dumb' and 'NO_COLOR' not in os.environ
+CYAN, GREEN, YELLOW, RED, DIM = '1;36', '1;32', '1;33', '1;31', '2'
+
+
+def paint(text, color):
+    return '\033[{}m{}\033[0m'.format(color, text) if COLOR else text
+
+
 def ask(prompt, default=''):
-    return input(prompt).strip() or default
+    return input('  ' + paint(prompt.rstrip(), CYAN) + ' ').strip() or default
+
+
+def confirm(question, default=False, danger=False):
+    hint = '[Y/n]' if default else '[y/N]'
+    label = paint(question, RED if danger else CYAN)
+    result = input('  {} {} '.format(label, paint(hint, YELLOW))).strip().lower()
+    return result != 'n' if default else result == 'y'
+
+
+def menu(title, rows, default='', danger='', status=''):
+    # 按终端列数居中，中文字符占两列。空行标记同一菜单内的分组。
+    width = min(48, max(12, shutil.get_terminal_size().columns - 4))
+    cells = sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in title)
+    side = max(0, (width - cells - 4) // 2)
+    heading = '━' * side + '  ' + title + '  ' + '━' * max(0, width - cells - 4 - side)
+    rule = '  ' + paint('─' * width, DIM)
+    print('\n  ' + paint(heading if side else title, CYAN))
+    if status:
+        print('  ' + status)
+        print(rule)
+    else:
+        print()
+    choices = []
+    for row in rows:
+        if row is None:
+            print(rule)
+            continue
+        key, label = row
+        choices.append(key)
+        if key == danger:
+            label = paint(label, RED)
+        if key == default:
+            label += paint('  (默认)', YELLOW)
+        print('   {}  {}'.format(paint(key + '.', GREEN), label))
+    print(rule)
+    prompt = '请输入选项 [{}-{}]：'.format(min(choices), max(choices))
+    while True:
+        answer = ask(prompt, default)
+        if answer in choices:
+            return answer
+        print('  ' + paint('选项无效，请重新输入。', YELLOW))
+
+
+def service_status():
+    if not BINARY.is_file():
+        return '服务  ' + paint('尚未安装', YELLOW)
+    running = active()
+    enabled = ok('systemctl', 'is-enabled', '--quiet', SERVICE)
+    state = paint('运行中', GREEN) if running else paint('已停止', YELLOW)
+    boot = paint('已开启', GREEN) if enabled else paint('已关闭', YELLOW)
+    return '服务  {}    自启  {}'.format(state, boot)
 
 
 def password():
-    value = getpass.getpass('密码（回车生成随机密码）：')
+    value = getpass.getpass('  ' + paint('密码（回车随机生成）：', CYAN) + ' ')
     return value or secrets.token_hex(16)
 
 
@@ -178,7 +238,7 @@ def pick_ports(config):
             require(number not in busy or (CONF.exists() and number == current),
                     '端口已占用')
             spec = str(number)
-            if ask('启用端口跳跃？[y/N] ').lower() == 'y':
+            if confirm('启用端口跳跃？'):
                 low = port(ask('起始端口：'))
                 high = port(ask('末尾端口：'))
                 require(low < high, '末尾端口必须大于起始端口')
@@ -241,7 +301,10 @@ def addresses():
 def choose_addresses(previous):
     found = addresses()
     saved = previous or found
-    raw = ask('客户端 IP，多个用空格分隔（回车沿用 {}）：'.format(' '.join(saved) or '无，请手填'))
+    print('  客户端 IP' + paint('  (多个地址用空格分隔)', DIM))
+    for addr in saved:
+        print('    ' + paint(addr, GREEN))
+    raw = ask('回车沿用，或输入新地址：' if saved else '请输入客户端 IP：')
     ips = [str(ipaddress.ip_address(x)) for x in raw.split()] if raw else saved
     require(ips, '未取得有效地址，已保留现有配置')
     require(len({ipaddress.ip_address(x).version for x in ips}) == len(ips),
@@ -450,7 +513,7 @@ def issue(domain):
         records = set()
     if not local.intersection(records):
         print('DNS 未匹配到当前主机。解析地址', sorted(records), '本机地址', sorted(local))
-        require(ask('仍要尝试申请？[y/N] ').lower() == 'y', '已取消申请')
+        require(confirm('仍要尝试申请？'), '已取消申请')
     deb = bool(shutil.which('apt-get'))
     install_packages('socat', 'cron' if deb else 'cronie')
     run('systemctl', 'enable', '--now', 'cron' if deb else 'crond')
@@ -473,7 +536,11 @@ def issue(domain):
 
 
 def choose_cert(config, meta, tmp):
-    choice = ask('证书 1.自签（默认） 2.ACME 3.自定义：', '1')
+    choice = menu('证书设置', [
+        ('1', '自签证书'),
+        ('2', '使用 ACME 自动申请'),
+        ('3', '自定义证书路径'),
+    ], default='1')
     if choice == '1':
         kind, domain = 'self', 'www.bing.com'
         cert, key = tmp / 'cert.crt', tmp / 'private.key'
@@ -735,7 +802,12 @@ def install_menu(tmp):
     legacy = None
     fresh = not CONF.exists()
     if not fresh:
-        choice = ask('已有配置。1.仅更新内核（默认） 2.重新配置并备份 3.取消：', '1')
+        choice = menu('检测到已有配置', [
+            ('1', '保留配置，仅更新内核'),
+            ('2', '备份并重新配置'),
+            None,
+            ('3', '取消'),
+        ], default='1')
         if choice == '1':
             update(tmp)
             return
@@ -749,8 +821,8 @@ def install_menu(tmp):
     pick_ports(config)
     config['auth'] = {'type': 'password', 'password': password()}
     set_site(config)
-    set_obfs(config, ask('启用 Salamander？[y/N] ').lower() == 'y')
-    set_mode(config, ask('优先使用 IPv4？[Y/n] ').lower() != 'n')
+    set_obfs(config, confirm('启用 Salamander 混淆？'))
+    set_mode(config, confirm('优先使用 IPv4？', default=True))
     meta['IPS'] = choose_addresses([])
     choose_cert(config, meta, tmp)
     apply_config(tmp, config, meta, fresh=fresh, install=True, new_cert=True)
@@ -759,7 +831,18 @@ def install_menu(tmp):
 
 def edit(tmp):
     config, meta = load_existing()
-    choice = ask('1.端口 2.密码 3.证书 4.网站 5.混淆开关 6.IPv4 优先开关 7.客户端地址/重新生成：')
+    choice = menu('修改配置', [
+        ('1', '修改端口'),
+        ('2', '修改密码'),
+        ('3', '更换证书'),
+        ('4', '修改伪装网站'),
+        None,
+        ('5', '切换 Salamander 混淆'),
+        ('6', '切换 IPv4 优先'),
+        ('7', '修改地址或重新生成配置'),
+        None,
+        ('0', '退出'),
+    ])
     if choice == '1':
         pick_ports(config)
     elif choice == '2':
@@ -791,7 +874,15 @@ def show():
 
 
 def manage():
-    action = ask('1.启动 2.停止 3.重启 4.切换开机自启：')
+    action = menu('服务管理', [
+        ('1', '启动服务'),
+        ('2', '停止服务'),
+        ('3', '重启服务'),
+        None,
+        ('4', '切换开机自启'),
+        None,
+        ('0', '退出'),
+    ], status=service_status())
     if action == '4':
         enabled = ok('systemctl', 'is-enabled', '--quiet', SERVICE)
         run('systemctl', 'disable' if enabled else 'enable', SERVICE)
@@ -804,9 +895,10 @@ def manage():
 
 
 def uninstall(tmp):
-    if ask('卸载服务和内核？[y/N] ').lower() != 'y':
+    if not confirm('卸载服务和内核？', danger=True):
         return
-    purge = ask('同时删除配置、专用证书目录与客户端文件？[y/N] ').lower() == 'y'
+    print('  ' + paint('清理范围包括配置、专用证书和客户端文件。', YELLOW))
+    purge = confirm('同时删除这些文件？', danger=True)
     script = installer(tmp)
     legacy = None
     if CONF.is_file() and ((CLIENT / 'url.txt').exists() or STATE.exists()):
@@ -841,9 +933,18 @@ def main():
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise RuntimeError('另一次管理操作正在运行')
-        print('Hysteria 2 管理')
-        print('1.安装或重新配置  2.卸载  3.服务管理  4.修改配置  5.显示节点  6.仅更新内核  0.退出')
-        action = ask('请选择：')
+        action = menu('Hysteria 2 管理菜单', [
+            ('1', '安装或重新配置'),
+            ('2', '卸载 Hysteria 2'),
+            None,
+            ('3', '服务管理'),
+            ('4', '修改配置'),
+            ('5', '显示节点配置'),
+            None,
+            ('6', '更新 Hysteria 2 内核'),
+            None,
+            ('0', '退出'),
+        ], danger='2', status=service_status())
         if action in ('1', '2', '4', '6'):
             {'1': install_menu, '2': uninstall, '4': edit, '6': update}[action](Path(tmp))
         elif action == '3':
