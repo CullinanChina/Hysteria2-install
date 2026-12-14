@@ -1,683 +1,452 @@
 #!/usr/bin/env bash
 #
-# install_server.sh - hysteria server install script
-# Try `install_server.sh --help` for usage.
-#
+# install_server.sh - Hysteria 2 server installer, revised for Hysteria2-install.
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2023 Aperture Internet Laboratory
 #
+# 以 root 运行 bash install_server.sh --help 查看用法。
+set -euo pipefail
+umask 077
+export LC_ALL=C
 
-set -e
+BINARY=/usr/local/bin/hysteria
+UNIT_DIR=/etc/systemd/system
+SERVICE=hysteria-server.service
+UNIT=$UNIT_DIR/$SERVICE
+TEMPLATE=$UNIT_DIR/hysteria-server@.service
+CONFIG=/etc/hysteria/config.yaml
+RELEASES=https://github.com/HyNetworks/hysteria/releases
+MANIFEST_2140=ab844879a3323b948c2fcd338c4d06a888255e44963b985ac98cd4b32e8a5627
+VERSION_RE='^v2\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-?[a-zA-Z][a-zA-Z0-9.-]*)?$'
 
+action=install
+force=0
+local_file=
+version=
+arch=${ARCHITECTURE:-}
+use_systemd=1
+service_user=${HYSTERIA_USER:-}
+service_home=${HYSTERIA_HOME_DIR:-}
+service_group=
+work=
+stage=
+transaction=0
+created_user=0
+restore_boot=
+restore_running=0
+declare -a active_units=() changed=() created_dirs=()
 
-###
-# SCRIPT CONFIGURATION
-###
-
-# Basename of this script
-SCRIPT_NAME="$(basename "$0")"
-
-# Command line arguments of this script
-SCRIPT_ARGS=("$@")
-
-# Path for installing executable
-EXECUTABLE_INSTALL_PATH="/usr/local/bin/hysteria"
-
-# Paths to install systemd files
-SYSTEMD_SERVICES_DIR="/etc/systemd/system"
-
-# Directory to store hysteria config file
-CONFIG_DIR="/etc/hysteria"
-
-# URLs of GitHub
-REPO_URL="https://github.com/apernet/hysteria"
-API_BASE_URL="https://api.github.com/repos/apernet/hysteria"
-
-# curl command line flags.
-# To using a proxy, please specify ALL_PROXY in the environ variable, such like:
-# export ALL_PROXY=socks5h://192.0.2.1:1080
-CURL_FLAGS=(-L -f -q --retry 5 --retry-delay 10 --retry-max-time 60)
-
-
-###
-# AUTO DETECTED GLOBAL VARIABLE
-###
-
-# Package manager
-PACKAGE_MANAGEMENT_INSTALL="${PACKAGE_MANAGEMENT_INSTALL:-}"
-
-# Operating System of current machine, supported: linux
-OPERATING_SYSTEM="${OPERATING_SYSTEM:-}"
-
-# Architecture of current machine, supported: 386, amd64, arm, arm64, mipsle, s390x
-ARCHITECTURE="${ARCHITECTURE:-}"
-
-# User for running hysteria
-HYSTERIA_USER="${HYSTERIA_USER:-}"
-
-# Directory for ACME certificates storage
-HYSTERIA_HOME_DIR="${HYSTERIA_HOME_DIR:-}"
-
-
-###
-# ARGUMENTS
-###
-
-# Supported operation: install, remove, check_update
-OPERATION=
-
-# User specified version to install
-VERSION=
-
-# Force install even if installed
-FORCE=
-
-# User specified binary to install
-LOCAL_FILE=
-
-
-###
-# COMMAND REPLACEMENT & UTILITIES
-###
-
-has_command() {
-  local _command=$1
-
-  type -P "$_command" > /dev/null 2>&1
+die() {
+    printf '错误：%s\n' "$1" >&2
+    exit "${2:-1}"
 }
 
-curl() {
-  command curl "${CURL_FLAGS[@]}" "$@"
-}
-
-mktemp() {
-  command mktemp "$@" "/tmp/hyservinst.XXXXXXXXXX"
-}
-
-tput() {
-  if has_command tput; then
-    command tput "$@"
-  fi
-}
-
-tred() {
-  tput setaf 1
-}
-
-tgreen() {
-  tput setaf 2
-}
-
-tyellow() {
-  tput setaf 3
-}
-
-tblue() {
-  tput setaf 4
-}
-
-taoi() {
-  tput setaf 6
-}
-
-tbold() {
-  tput bold
-}
-
-treset() {
-  tput sgr0
-}
-
-note() {
-  local _msg="$1"
-
-  echo -e "$SCRIPT_NAME: $(tbold)note: $_msg$(treset)"
-}
-
-warning() {
-  local _msg="$1"
-
-  echo -e "$SCRIPT_NAME: $(tyellow)warning: $_msg$(treset)"
-}
-
-error() {
-  local _msg="$1"
-
-  echo -e "$SCRIPT_NAME: $(tred)error: $_msg$(treset)"
-}
-
-has_prefix() {
-    local _s="$1"
-    local _prefix="$2"
-
-    if [[ -z "$_prefix" ]]; then
-        return 0
-    fi
-
-    if [[ -z "$_s" ]]; then
-        return 1
-    fi
-
-    [[ "x$_s" != "x${_s#"$_prefix"}" ]]
-}
-
-generate_random_password() {
-  dd if=/dev/random bs=18 count=1 status=none | base64
-}
-
-systemctl() {
-  if [[ "x$FORCE_NO_SYSTEMD" == "x2" ]] || ! has_command systemctl; then
-    warning "Ignored systemd command: systemctl $@"
-    return
-  fi
-
-  command systemctl "$@"
-}
-
-show_argument_error_and_exit() {
-  local _error_msg="$1"
-
-  error "$_error_msg"
-  echo "Try \"$0 --help\" for usage." >&2
-  exit 22
-}
-
-install_content() {
-  local _install_flags="$1"
-  local _content="$2"
-  local _destination="$3"
-  local _overwrite="$4"
-
-  local _tmpfile="$(mktemp)"
-
-  echo -ne "Install $_destination ... "
-  echo "$_content" > "$_tmpfile"
-  if [[ -z "$_overwrite" && -e "$_destination" ]]; then
-    echo -e "exists"
-  elif install "$_install_flags" "$_tmpfile" "$_destination"; then
-    echo -e "ok"
-  fi
-
-  rm -f "$_tmpfile"
-}
-
-remove_file() {
-  local _target="$1"
-
-  echo -ne "Remove $_target ... "
-  if rm "$_target"; then
-    echo -e "ok"
-  fi
-}
-
-exec_sudo() {
-  # exec sudo with configurable environ preserved.
-  local _saved_ifs="$IFS"
-  IFS=$'\n'
-  local _preserved_env=(
-    $(env | grep "^PACKAGE_MANAGEMENT_INSTALL=" || true)
-    $(env | grep "^OPERATING_SYSTEM=" || true)
-    $(env | grep "^ARCHITECTURE=" || true)
-    $(env | grep "^HYSTERIA_\w*=" || true)
-    $(env | grep "^FORCE_\w*=" || true)
-  )
-  IFS="$_saved_ifs"
-
-  exec sudo env \
-    "${_preserved_env[@]}" \
-    "$@"
-}
-
-detect_package_manager() {
-  if [[ -n "$PACKAGE_MANAGEMENT_INSTALL" ]]; then
-    return 0
-  fi
-
-  if has_command apt; then
-    PACKAGE_MANAGEMENT_INSTALL='apt -y --no-install-recommends install'
-    return 0
-  fi
-
-  if has_command dnf; then
-    PACKAGE_MANAGEMENT_INSTALL='dnf -y install'
-    return 0
-  fi
-
-  if has_command yum; then
-    PACKAGE_MANAGEMENT_INSTALL='yum -y install'
-    return 0
-  fi
-
-  if has_command zypper; then
-    PACKAGE_MANAGEMENT_INSTALL='zypper install -y --no-recommends'
-    return 0
-  fi
-
-  if has_command pacman; then
-    PACKAGE_MANAGEMENT_INSTALL='pacman -Syu --noconfirm'
-    return 0
-  fi
-
-  return 1
-}
-
-install_software() {
-  local _package_name="$1"
-
-  if ! detect_package_manager; then
-    error "Supported package manager is not detected, please install the following package manually:"
-    echo
-    echo -e "\t* $_package_name"
-    echo
-    exit 65
-  fi
-
-  echo "Installing missing dependence '$_package_name' with '$PACKAGE_MANAGEMENT_INSTALL' ... "
-  if $PACKAGE_MANAGEMENT_INSTALL "$_package_name"; then
-    echo "ok"
-  else
-    error "Cannot install '$_package_name' with detected package manager, please install it manually."
-    exit 65
-  fi
-}
-
-is_user_exists() {
-  local _user="$1"
-
-  id "$_user" > /dev/null 2>&1
-}
-
-rerun_with_sudo() {
-  if ! has_command sudo; then
-    return 13
-  fi
-
-  local _target_script
-
-  if has_prefix "$0" "/dev/fd/"; then
-    local _tmp_script="$(mktemp)"
-    chmod +x "$_tmp_script"
-
-    if has_command curl; then
-      curl -o "$_tmp_script" 'https://get.hy2.sh/'
-    elif has_command wget; then
-      wget -O "$_tmp_script" 'https://get.hy2.sh'
-    else
-      return 127
-    fi
-
-    _target_script="$_tmp_script"
-  else
-    _target_script="$0"
-  fi
-
-  note "Re-running this script with sudo. You can also specify FORCE_NO_ROOT=1 to force this script to run as the current user."
-  exec_sudo "$_target_script" "${SCRIPT_ARGS[@]}"
-}
-
-check_permission() {
-  if [[ "$UID" -eq '0' ]]; then
-    return
-  fi
-
-  note "The user running this script is not root."
-
-  case "$FORCE_NO_ROOT" in
-    '1')
-      warning "FORCE_NO_ROOT=1 detected, we will proceed without root, but you may get insufficient privileges errors."
-      ;;
-    *)
-      if ! rerun_with_sudo; then
-        error "Please run this script with root or specify FORCE_NO_ROOT=1 to force this script to run as the current user."
-        exit 13
-      fi
-      ;;
-  esac
-}
-
-check_environment_operating_system() {
-  if [[ -n "$OPERATING_SYSTEM" ]]; then
-    warning "OPERATING_SYSTEM=$OPERATING_SYSTEM detected, operating system detection will not be performed."
-    return
-  fi
-
-  if [[ "x$(uname)" == "xLinux" ]]; then
-    OPERATING_SYSTEM=linux
-    return
-  fi
-
-  error "This script only supports Linux."
-  note "Specify OPERATING_SYSTEM=[linux|darwin|freebsd|windows] to bypass this check and force this script to run on this $(uname)."
-  exit 95
-}
-
-check_environment_architecture() {
-  if [[ -n "$ARCHITECTURE" ]]; then
-    warning "ARCHITECTURE=$ARCHITECTURE detected, architecture detection will not be performed."
-    return
-  fi
-
-  case "$(uname -m)" in
-    'i386' | 'i686')
-      ARCHITECTURE='386'
-      ;;
-    'amd64' | 'x86_64')
-      ARCHITECTURE='amd64'
-      ;;
-    'armv5tel' | 'armv6l' | 'armv7' | 'armv7l')
-      ARCHITECTURE='arm'
-      ;;
-    'armv8' | 'aarch64')
-      ARCHITECTURE='arm64'
-      ;;
-    'mips' | 'mipsle' | 'mips64' | 'mips64le')
-      ARCHITECTURE='mipsle'
-      ;;
-    's390x')
-      ARCHITECTURE='s390x'
-      ;;
-    *)
-      error "The architecture '$(uname -a)' is not supported."
-      note "Specify ARCHITECTURE=<architecture> to bypass this check and force this script to run on this $(uname -m)."
-      exit 8
-      ;;
-  esac
-}
-
-check_environment_systemd() {
-  if [[ -d "/run/systemd/system" ]] || grep -q systemd <(ls -l /sbin/init); then
-    return
-  fi
-
-  case "$FORCE_NO_SYSTEMD" in
-    '1')
-      warning "FORCE_NO_SYSTEMD=1, we will proceed as normal even if systemd is not detected."
-      ;;
-    '2')
-      warning "FORCE_NO_SYSTEMD=2, we will proceed but skip all systemd related commands."
-      ;;
-    *)
-      error "This script only supports Linux distributions with systemd."
-      note "Specify FORCE_NO_SYSTEMD=1 to disable this check and force this script to run as if systemd exists."
-      note "Specify FORCE_NO_SYSTEMD=2 to disable this check and skip all systemd related commands."
-      ;;
-  esac
-}
-
-check_environment_curl() {
-  if has_command curl; then
-    return
-  fi
-
-  install_software curl
-}
-
-check_environment_grep() {
-  if has_command grep; then
-    return
-  fi
-
-  install_software grep
-}
-
-check_environment() {
-  check_environment_operating_system
-  check_environment_architecture
-  check_environment_systemd
-  check_environment_curl
-  check_environment_grep
-}
-
-vercmp_segment() {
-  local _lhs="$1"
-  local _rhs="$2"
-
-  if [[ "x$_lhs" == "x$_rhs" ]]; then
-    echo 0
-    return
-  fi
-  if [[ -z "$_lhs" ]]; then
-    echo -1
-    return
-  fi
-  if [[ -z "$_rhs" ]]; then
-    echo 1
-    return
-  fi
-
-  local _lhs_num="${_lhs//[A-Za-z]*/}"
-  local _rhs_num="${_rhs//[A-Za-z]*/}"
-
-  if [[ "x$_lhs_num" == "x$_rhs_num" ]]; then
-    echo 0
-    return
-  fi
-  if [[ -z "$_lhs_num" ]]; then
-    echo -1
-    return
-  fi
-  if [[ -z "$_rhs_num" ]]; then
-    echo 1
-    return
-  fi
-  local _numcmp=$(($_lhs_num - $_rhs_num))
-  if [[ "$_numcmp" -ne 0 ]]; then
-    echo "$_numcmp"
-    return
-  fi
-
-  local _lhs_suffix="${_lhs#"$_lhs_num"}"
-  local _rhs_suffix="${_rhs#"$_rhs_num"}"
-
-  if [[ "x$_lhs_suffix" == "x$_rhs_suffix" ]]; then
-    echo 0
-    return
-  fi
-  if [[ -z "$_lhs_suffix" ]]; then
-    echo 1
-    return
-  fi
-  if [[ -z "$_rhs_suffix" ]]; then
-    echo -1
-    return
-  fi
-  if [[ "$_lhs_suffix" < "$_rhs_suffix" ]]; then
-    echo -1
-    return
-  fi
-  echo 1
-}
-
-vercmp() {
-  local _lhs=${1#v}
-  local _rhs=${2#v}
-
-  while [[ -n "$_lhs" && -n "$_rhs" ]]; do
-    local _clhs="${_lhs/.*/}"
-    local _crhs="${_rhs/.*/}"
-
-    local _segcmp="$(vercmp_segment "$_clhs" "$_crhs")"
-    if [[ "$_segcmp" -ne 0 ]]; then
-      echo "$_segcmp"
-      return
-    fi
-
-    _lhs="${_lhs#"$_clhs"}"
-    _lhs="${_lhs#.}"
-    _rhs="${_rhs#"$_crhs"}"
-    _rhs="${_rhs#.}"
-  done
-
-  if [[ "x$_lhs" == "x$_rhs" ]]; then
-    echo 0
-    return
-  fi
-
-  if [[ -z "$_lhs" ]]; then
-    echo -1
-    return
-  fi
-
-  if [[ -z "$_rhs" ]]; then
-    echo 1
-    return
-  fi
-
-  return
-}
-
-check_hysteria_user() {
-  local _default_hysteria_user="$1"
-
-  if [[ -n "$HYSTERIA_USER" ]]; then
-    return
-  fi
-
-  if [[ ! -e "$SYSTEMD_SERVICES_DIR/hysteria-server.service" ]]; then
-    HYSTERIA_USER="$_default_hysteria_user"
-    return
-  fi
-
-  HYSTERIA_USER="$(grep -o '^User=\w*' "$SYSTEMD_SERVICES_DIR/hysteria-server.service" | tail -1 | cut -d '=' -f 2 || true)"
-
-  if [[ -z "$HYSTERIA_USER" ]]; then
-    HYSTERIA_USER="$_default_hysteria_user"
-  fi
-}
-
-check_hysteria_homedir() {
-  local _default_hysteria_homedir="$1"
-
-  if [[ -n "$HYSTERIA_HOME_DIR" ]]; then
-    return
-  fi
-
-  if ! is_user_exists "$HYSTERIA_USER"; then
-    HYSTERIA_HOME_DIR="$_default_hysteria_homedir"
-    return
-  fi
-
-  HYSTERIA_HOME_DIR="$(eval echo ~"$HYSTERIA_USER")"
-}
-
-
-###
-# ARGUMENTS PARSER
-###
-
-show_usage_and_exit() {
-  echo
-  echo -e "\t$(tbold)$SCRIPT_NAME$(treset) - hysteria server install script"
-  echo
-  echo -e "Usage:"
-  echo
-  echo -e "$(tbold)Install hysteria$(treset)"
-  echo -e "\t$0 [ -f | -l <file> | --version <version> ]"
-  echo -e "Flags:"
-  echo -e "\t-f, --force\tForce re-install latest or specified version even if it has been installed."
-  echo -e "\t-l, --local <file>\tInstall specified hysteria binary instead of download it."
-  echo -e "\t--version <version>\tInstall specified version instead of the latest."
-  echo
-  echo -e "$(tbold)Remove hysteria$(treset)"
-  echo -e "\t$0 --remove"
-  echo
-  echo -e "$(tbold)Check for the update$(treset)"
-  echo -e "\t$0 -c"
-  echo -e "\t$0 --check"
-  echo
-  echo -e "$(tbold)Show this help$(treset)"
-  echo -e "\t$0 -h"
-  echo -e "\t$0 --help"
-  exit 0
+usage() {
+    cat <<'HELP'
+Hysteria 2 服务安装器
+  bash install_server.sh                  安装或升级到最新稳定版
+  bash install_server.sh --check          检查是否有新版本（-c）
+  bash install_server.sh --version v2.14.0  安装指定版本
+  bash install_server.sh --local 文件     安装可信的本地内核（-l）
+  bash install_server.sh --force          强制重装（-f，可与指定版本或本地文件合用）
+  bash install_server.sh --remove         卸载默认服务及内核，保留配置、证书和账号
+  bash install_server.sh --help           查看帮助（-h）
+
+首次安装只生成示例配置，配置完成后再手动启动服务。
+升级仅重启原来正在运行的服务。其他实例使用共享内核时停止卸载。
+HELP
 }
 
 parse_arguments() {
-  while [[ "$#" -gt '0' ]]; do
-    case "$1" in
-      '--remove')
-        if [[ -n "$OPERATION" && "$OPERATION" != 'remove' ]]; then
-          show_argument_error_and_exit "Option '--remove' is in conflict with other options."
-        fi
-        OPERATION='remove'
-        ;;
-      '--version')
-        VERSION="$2"
-        if [[ -z "$VERSION" ]]; then
-          show_argument_error_and_exit "Please specify the version for option '--version'."
-        fi
+    while (( $# )); do
+        case $1 in
+            -c|--check)
+                [[ $action != remove ]] || die '--check 与 --remove 冲突' 22
+                action=check ;;
+            --remove)
+                [[ $action != check ]] || die '--remove 与 --check 冲突' 22
+                action=remove ;;
+            -f|--force) force=1 ;;
+            -h|--help) usage; exit 0 ;;
+            -l|--local)
+                [[ -z $local_file && -n ${2:-} && $2 != -* ]] || die '--local 需要一个本地文件路径' 22
+                local_file=$2
+                shift ;;
+            --version)
+                [[ -z $version && ${2:-} =~ $VERSION_RE ]] || die '请指定一个有效版本，例如 v2.14.0' 22
+                version=$2
+                shift ;;
+            *) die "未知参数：$1" 22 ;;
+        esac
         shift
-        if ! has_prefix "$VERSION" 'v'; then
-          show_argument_error_and_exit "Version numbers should begin with 'v' (such as 'v2.0.0'), got '$VERSION'"
-        fi
-        ;;
-      '-c' | '--check')
-        if [[ -n "$OPERATION" && "$OPERATION" != 'check' ]]; then
-          show_argument_error_and_exit "Option '-c' or '--check' is in conflict with other options."
-        fi
-        OPERATION='check_update'
-        ;;
-      '-f' | '--force')
-        FORCE='1'
-        ;;
-      '-h' | '--help')
-        show_usage_and_exit
-        ;;
-      '-l' | '--local')
-        LOCAL_FILE="$2"
-        if [[ -z "$LOCAL_FILE" ]]; then
-          show_argument_error_and_exit "Please specify the local binary to install for option '-l' or '--local'."
-        fi
-        break
-        ;;
-      *)
-        show_argument_error_and_exit "Unknown option '$1'"
-        ;;
-    esac
-    shift
-  done
-
-  if [[ -z "$OPERATION" ]]; then
-    OPERATION='install'
-  fi
-
-  # validate arguments
-  case "$OPERATION" in
-    'install')
-      if [[ -n "$VERSION" && -n "$LOCAL_FILE" ]]; then
-        show_argument_error_and_exit '--version and --local cannot be used together.'
-      fi
-      ;;
-    *)
-      if [[ -n "$VERSION" ]]; then
-        show_argument_error_and_exit "--version is only valid for install operation."
-      fi
-      if [[ -n "$LOCAL_FILE" ]]; then
-        show_argument_error_and_exit "--local is only valid for install operation."
-      fi
-      ;;
-  esac
+    done
+    if [[ $action != install && ( -n $version || -n $local_file || $force == 1 ) ]]; then
+        die '--check 和 --remove 均不能与安装参数合用' 22
+    fi
+    [[ -z $version || -z $local_file ]] || die '--local 和 --version 不能合用' 22
 }
 
+require_permissions() {
+    if (( EUID == 0 )) || [[ $action == check || ${FORCE_NO_ROOT:-} == 1 ]]; then
+        return
+    fi
+    command -v sudo >/dev/null || die '请以 root 身份运行。' 13
+    [[ -f $0 && -r $0 ]] || die '请保存脚本到本地，再以 root 身份运行。' 13
+    local key
+    local -a settings=()
+    for key in ARCHITECTURE OPERATING_SYSTEM HYSTERIA_USER HYSTERIA_HOME_DIR FORCE_NO_SYSTEMD PACKAGE_MANAGEMENT_INSTALL; do
+        if [[ -n ${!key:-} ]]; then
+            settings+=("$key=${!key}")
+        fi
+    done
+    exec sudo env "${settings[@]}" bash -- "$0" "$@"
+}
 
-###
-# FILE TEMPLATES
-###
+check_environment() {
+    [[ ${OPERATING_SYSTEM:-$(uname -s)} == [Ll]inux ]] || die '仅支持 Linux。'
+    if [[ $action != check ]]; then
+        case ${FORCE_NO_SYSTEMD:-0} in
+            2) use_systemd=0 ;;
+            1) ;;
+            0) [[ -d /run/systemd/system ]] || die '当前系统未运行 systemd。' ;;
+            *) die 'FORCE_NO_SYSTEMD 仅支持 0、1 或 2。' ;;
+        esac
+        if (( use_systemd )); then
+            command -v systemctl >/dev/null || die '缺少 systemctl。'
+        fi
+        command -v flock >/dev/null || die '请安装 util-linux 以提供 flock。'
+        exec 9>/run/hysteria-server-install.lock
+        flock -n 9 || die '另一次安装或卸载正在运行。'
+    fi
+    if [[ $action == install ]]; then
+        command -v sha256sum >/dev/null || die '请安装 coreutils 以提供 sha256sum。'
+        if [[ -n $local_file ]]; then
+            [[ -s $local_file && -f $local_file && -r $local_file ]] || die '本地内核文件不存在、为空或不可读。'
+            return
+        fi
+        detect_arch
+    fi
+    if [[ $action != remove ]] && ! command -v curl >/dev/null; then
+        (( EUID == 0 )) || die '请先安装 curl 和 ca-certificates。'
+        if [[ -n ${PACKAGE_MANAGEMENT_INSTALL:-} ]]; then
+            local -a pkg
+            read -r -a pkg <<<"$PACKAGE_MANAGEMENT_INSTALL"
+            "${pkg[@]}" curl ca-certificates
+        elif command -v apt-get >/dev/null; then
+            apt-get update
+            apt-get install -y --no-install-recommends curl ca-certificates
+        elif command -v dnf >/dev/null; then
+            dnf install -y curl ca-certificates
+        elif command -v yum >/dev/null; then
+            yum install -y curl ca-certificates
+        elif command -v zypper >/dev/null; then
+            zypper --non-interactive install curl ca-certificates
+        elif command -v pacman >/dev/null; then
+            pacman -S --needed --noconfirm curl ca-certificates
+        else
+            die '请先安装 curl 和 ca-certificates。'
+        fi
+    fi
+}
 
-# /etc/systemd/system/hysteria-server.service
-tpl_hysteria_server_service_base() {
-  local _config_name="$1"
+detect_arch() {
+    case ${arch:-$(uname -m)} in
+        x86_64|amd64) arch=amd64 ;;
+        i386|i486|i586|i686|386) arch=386 ;;
+        armv5tel|armv5) arch=armv5 ;;
+        armv6l|armv7|armv7l|arm) arch=arm ;;
+        armv8|arm64|aarch64) arch=arm64 ;;
+        mips|mips64|mips64le|mipsel|mipsle) arch=mipsle ;;
+        loongarch64|loong64) arch=loong64 ;;
+        s390x|riscv64) arch=${arch:-$(uname -m)} ;;
+        amd64-avx|mipsle-sf) ;;
+        *) die "没有匹配的 Linux 发布包：${arch:-$(uname -m)}" 8 ;;
+    esac
+}
 
-  cat << EOF
+fetch() {
+    curl -q -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 10 --max-time 180 --retry 3 --retry-delay 2 "$@"
+}
+
+latest_version() {
+    local url tag
+    url=$(fetch -I -o /dev/null -w '%{url_effective}' "$RELEASES/latest") || die '获取最新版本失败。' 11
+    if [[ $url =~ ^https://github\.com/(HyNetworks|apernet)/hysteria/releases/tag/app(/|%2[Ff])(v2\.[0-9]+\.[0-9]+)$ ]]; then
+        tag=${BASH_REMATCH[3]}
+        printf '%s\n' "$tag"
+    else
+        die '无法识别最新稳定版本，请稍后重试。' 11
+    fi
+}
+
+binary_version() {
+    local output tag
+    output=$("$1" version 2>/dev/null) || return 1
+    tag=$(awk '$1 == "Version:" {print $2}' <<<"$output")
+    [[ $tag =~ $VERSION_RE ]] || return 1
+    printf '%s\n' "$tag"
+}
+
+# 远端 latest 是稳定版本。相同数字版本的预发布版排在正式版之前。
+is_older() {
+    local current=$1 latest=$2 base first
+    base=${current#v}
+    base=v${base%%[a-zA-Z]*}
+    base=${base%-}
+    if [[ $base == "$latest" ]]; then
+        [[ $current != "$latest" ]]
+        return
+    fi
+    first=$(printf '%s\n' "$base" "$latest" | sort -V | head -n 1)
+    [[ $first == "$base" ]]
+}
+
+digest() {
+    local result
+    result=$(sha256sum <"$1") || return 1
+    printf '%s\n' "${result%% *}"
+}
+
+fetch_manifest() {
+    local name="hysteria-linux-$arch" manifest="$work/hashes.txt"
+    fetch -o "$manifest" "$RELEASES/download/app/$version/hashes.txt"
+    if [[ $version == v2.14.0 ]]; then
+        [[ $(digest "$manifest") == "$MANIFEST_2140" ]] || die 'v2.14.0 发布清单校验失败。'
+    fi
+    expected=$(awk -v name="$name" '
+        { sub(/^\*/, "", $2); sub(/^build\//, "", $2) }
+        $2 == name && NF == 2 { print $1 }
+    ' "$manifest")
+    [[ $expected =~ ^[a-f0-9]{64}$ ]] || die '清单中没有唯一匹配的内核摘要。'
+}
+
+check_updates() {
+    local latest current
+    latest=$(latest_version)
+    if [[ ! -e $BINARY ]]; then
+        printf '尚未安装，可用版本 %s。\n' "$latest"
+        return
+    fi
+    current=$(binary_version "$BINARY") || die '无法读取当前版本，请检查已有内核。'
+    if is_older "$current" "$latest"; then
+        printf '发现更新：%s → %s\n' "$current" "$latest"
+    elif [[ $current == "$latest" ]]; then
+        printf '已是最新稳定版 %s。\n' "$current"
+    else
+        printf '本地版本 %s 高于最新稳定版 %s。\n' "$current" "$latest"
+    fi
+}
+
+# 只跟踪实际修改的文件。备份失败时不改动目标，恢复失败时保留现场。
+save_file() {
+    local path=$1
+    [[ ! -L $path && ( ! -e $path || -f $path ) ]] || die "目标不是普通文件：$path"
+    if [[ -f $path ]]; then
+        mkdir -p -- "$work/backup${path%/*}"
+        cp -a -- "$path" "$work/backup$path"
+    fi
+    changed+=("$path")
+}
+
+make_directory() {
+    local path=$1 mode=$2
+    if [[ ! -d $path ]]; then
+        mkdir -m "$mode" -- "$path"
+        created_dirs+=("$path")
+    fi
+}
+
+publish() {
+    local path=$1
+    save_file "$path"
+    mv -fT -- "$stage" "$path"
+    stage=
+    if command -v restorecon >/dev/null && [[ -e /sys/fs/selinux/enforce ]]; then
+        restorecon "$path"
+    fi
+}
+
+remove_file() {
+    local path=$1
+    if [[ -e $path || -L $path ]]; then
+        save_file "$path"
+        rm -- "$path"
+    fi
+}
+
+restart_unit() {
+    local unit=$1
+    systemctl restart "$unit" || return 1
+    sleep 1
+    systemctl is-active --quiet "$unit"
+}
+
+rollback() {
+    local failed=0 path i unit
+    printf '操作中断，正在恢复文件和服务状态。\n' >&2
+    for ((i=${#changed[@]}-1; i>=0; i--)); do
+        path=${changed[i]}
+        if [[ -f $work/backup$path ]]; then
+            cp -a --remove-destination -- "$work/backup$path" "$path" &&
+                cmp -s -- "$work/backup$path" "$path" || failed=1
+        else
+            rm -f -- "$path" || failed=1
+        fi
+    done
+    if (( use_systemd )); then
+        if (( ${#changed[@]} )); then
+            systemctl daemon-reload || failed=1
+        fi
+        case $restore_boot in
+            enabled) systemctl enable "$SERVICE" || failed=1 ;;
+            enabled-runtime) systemctl enable --runtime "$SERVICE" || failed=1 ;;
+        esac
+        if (( restore_running )); then
+            for unit in "${active_units[@]}"; do
+                restart_unit "$unit" || failed=1
+            done
+        fi
+    fi
+    if (( created_user )); then
+        userdel "$service_user" || failed=1
+    fi
+    for ((i=${#created_dirs[@]}-1; i>=0; i--)); do
+        rmdir -- "${created_dirs[i]}" || failed=1
+    done
+    return "$failed"
+}
+
+finish() {
+    local code=$?
+    trap - EXIT
+    trap '' HUP INT TERM
+    set +e
+    if [[ -n $stage ]]; then
+        rm -f -- "$stage"
+    fi
+    if (( transaction )); then
+        if (( code == 0 )); then code=1; fi
+        if ! rollback; then
+            printf '恢复未完成，请检查服务。备份保存在 %s\n' "$work" >&2
+            exit "$code"
+        fi
+        printf '已回滚本次变更。\n' >&2
+    fi
+    if [[ -n $work ]]; then
+        rm -rf -- "$work"
+    fi
+    exit "$code"
+}
+
+read_active_units() {
+    local output unit
+    output=$(systemctl list-units --type=service --state=active,activating,reloading \
+        --plain --no-pager --no-legend 'hysteria-server*.service')
+    while read -r unit _; do
+        if [[ $unit == "$SERVICE" || $unit == hysteria-server@?*.service ]]; then
+            active_units+=("$unit")
+        fi
+    done <<<"$output"
+}
+
+check_shared_units() {
+    local unit output
+    for unit in "${active_units[@]}"; do
+        [[ $unit == "$SERVICE" ]] || die "实例 $unit 仍在运行，已保留共享内核和服务模板。"
+    done
+    output=$(systemctl list-unit-files --type=service --no-legend --no-pager 'hysteria-server@*.service')
+    while read -r unit _; do
+        if [[ $unit == hysteria-server@?*.service ]]; then
+            die "仍有实例 $unit 使用共享服务模板，请先处理该实例。"
+        fi
+    done <<<"$output"
+}
+
+# 已有服务以 systemd 的有效设置为准，包含 drop-in 及独立用户组。
+resolve_identity() {
+    local account home
+    if (( use_systemd )) && [[ -f $UNIT ]]; then
+        service_user=$(systemctl show -p User --value "$SERVICE")
+        service_group=$(systemctl show -p Group --value "$SERVICE")
+        service_user=${service_user:-root}
+    fi
+    service_user=${service_user:-hysteria}
+    if account=$(getent passwd "$service_user"); then
+        IFS=: read -r _ _ _ _ _ home _ <<<"$account"
+        service_home=${service_home:-$home}
+        if [[ -z $service_group ]]; then
+            service_group=$(id -gn "$service_user")
+        fi
+    else
+        [[ ! -f $UNIT ]] || die "原服务账号 $service_user 不存在，请先恢复账号。"
+        [[ $service_user =~ ^[a-zA-Z_][a-zA-Z0-9_.-]*$ ]] || die '服务账号名称无效。'
+        service_home=${service_home:-/var/lib/$service_user}
+        service_group=$service_user
+        local -a group_option=(-U)
+        if getent group "$service_group" >/dev/null; then
+            group_option=(-g "$service_group")
+        fi
+        useradd -r -M "${group_option[@]}" -d "$service_home" -s /usr/sbin/nologin "$service_user"
+        created_user=1
+    fi
+    getent group "$service_group" >/dev/null || die "找不到服务用户组 $service_group。"
+    [[ $service_home == /* && $service_home != *$'\n'* ]] || die '服务工作目录必须为绝对路径。'
+    if [[ ! -d $service_home && ! -f $UNIT ]]; then
+        make_directory "$service_home" 0750
+        chown -- "$service_user:$service_group" "$service_home"
+    fi
+}
+
+install_example() {
+    if [[ -e $CONFIG || -L $CONFIG ]]; then
+        [[ -f $CONFIG ]] || die "已有配置文件不可用：$CONFIG"
+        return 0
+    fi
+    make_directory "${CONFIG%/*}" 0755
+    stage=$(mktemp "$CONFIG.tmp.XXXXXXXX")
+    local password
+    password=$(od -An -N 24 -tx1 /dev/urandom | tr -d ' \n')
+    [[ $password =~ ^[0-9a-f]{48}$ ]] || die '随机密码生成失败。'
+    cat >"$stage" <<EOF
+# 启动前请将占位域名和邮箱改成自己的信息。
+listen: :443
+acme:
+  domains:
+    - your.domain.net
+  email: your@email.com
+auth:
+  type: password
+  password: "$password"
+masquerade:
+  type: proxy
+  proxy:
+    url: https://news.ycombinator.com/
+    rewriteHost: true
+EOF
+    chown "root:$service_group" "$stage"
+    chmod 0640 "$stage"
+    publish "$CONFIG"
+}
+
+install_unit() {
+    local path=$1 name=$2
+    if [[ -e $path || -L $path ]]; then
+        [[ -f $path ]] || die "已有服务文件不可用：$path"
+        return 0
+    fi
+    stage=$(mktemp "$path.tmp.XXXXXXXX")
+    cat >"$stage" <<EOF
 [Unit]
-Description=Hysteria Server Service (${_config_name}.yaml)
+Description=Hysteria Server Service ($name.yaml)
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=$EXECUTABLE_INSTALL_PATH server --config ${CONFIG_DIR}/${_config_name}.yaml
-WorkingDirectory=$HYSTERIA_HOME_DIR
-User=$HYSTERIA_USER
-Group=$HYSTERIA_USER
+ExecStart=$BINARY server --config ${CONFIG%/*}/$name.yaml
+WorkingDirectory=$service_home
+User=$service_user
+Group=$service_group
 Environment=HYSTERIA_LOG_LEVEL=info
 CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
 AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_NET_RAW
@@ -686,389 +455,128 @@ NoNewPrivileges=true
 [Install]
 WantedBy=multi-user.target
 EOF
+    chmod 0644 "$stage"
+    publish "$path"
 }
 
-# /etc/systemd/system/hysteria-server.service
-tpl_hysteria_server_service() {
-  tpl_hysteria_server_service_base 'config'
-}
-
-# /etc/systemd/system/hysteria-server@.service
-tpl_hysteria_server_x_service() {
-  tpl_hysteria_server_service_base '%i'
-}
-
-# /etc/hysteria/config.yaml
-tpl_etc_hysteria_config_yaml() {
-  cat << EOF
-# listen: :443
-
-acme:
-  domains:
-    - your.domain.net
-  email: your@email.com
-
-auth:
-  type: password
-  password: $(generate_random_password)
-
-masquerade:
-  type: proxy
-  proxy:
-    url: https://news.ycombinator.com/
-    rewriteHost: true
-EOF
-}
-
-
-###
-# SYSTEMD
-###
-
-get_running_services() {
-  if [[ "x$FORCE_NO_SYSTEMD" == "x2" ]]; then
-    return
-  fi
-
-  systemctl list-units --state=active --plain --no-legend \
-    | grep -o "hysteria-server@*[^\s]*.service" || true
-}
-
-restart_running_services() {
-  if [[ "x$FORCE_NO_SYSTEMD" == "x2" ]]; then
-    return
-  fi
-
-  echo "Restarting running service ... "
-
-  for service in $(get_running_services); do
-    echo -ne "Restarting $service ... "
-    systemctl restart "$service"
-    echo "done"
-  done
-}
-
-stop_running_services() {
-  if [[ "x$FORCE_NO_SYSTEMD" == "x2" ]]; then
-    return
-  fi
-
-  echo "Stopping running service ... "
-
-  for service in $(get_running_services); do
-    echo -ne "Stopping $service ... "
-    systemctl stop "$service"
-    echo "done"
-  done
-}
-
-
-###
-# HYSTERIA & GITHUB API
-###
-
-is_hysteria_installed() {
-  # RETURN VALUE
-  # 0: hysteria is installed
-  # 1: hysteria is not installed
-
-  if [[ -f "$EXECUTABLE_INSTALL_PATH" || -h "$EXECUTABLE_INSTALL_PATH" ]]; then
-    return 0
-  fi
-  return 1
-}
-
-is_hysteria1_version() {
-  local _version="$1"
-
-  has_prefix "$_version" "v1." || has_prefix "$_version" "v0."
-}
-
-get_installed_version() {
-  if is_hysteria_installed; then
-    if "$EXECUTABLE_INSTALL_PATH" version > /dev/null 2>&1; then
-      "$EXECUTABLE_INSTALL_PATH" version | grep Version | grep -o 'v[.0-9]*'
-    elif "$EXECUTABLE_INSTALL_PATH" -v > /dev/null 2>&1; then
-      # hysteria 1
-      "$EXECUTABLE_INSTALL_PATH" -v | cut -d ' ' -f 3
+install_server() {
+    local current='' candidate expected actual unit
+    if [[ -f $BINARY ]]; then
+        if ! current=$(binary_version "$BINARY"); then
+            [[ $force == 1 ]] || die '已有内核版本无法识别，请检查是否为旧版，确认后可用 --force 修复。'
+        fi
     fi
-  fi
-}
-
-get_latest_version() {
-  if [[ -n "$VERSION" ]]; then
-    echo "$VERSION"
-    return
-  fi
-
-  local _tmpfile=$(mktemp)
-  if ! curl -sS -H 'Accept: application/vnd.github.v3+json' "$API_BASE_URL/releases/latest" -o "$_tmpfile"; then
-    error "Failed to get the latest version from GitHub API, please check your network and try again."
-    exit 11
-  fi
-
-  local _latest_version=$(grep 'tag_name' "$_tmpfile" | head -1 | grep -o '"app/v.*"')
-  _latest_version=${_latest_version#'"app/'}
-  _latest_version=${_latest_version%'"'}
-
-  if [[ -n "$_latest_version" ]]; then
-    echo "$_latest_version"
-  fi
-
-  rm -f "$_tmpfile"
-}
-
-download_hysteria() {
-  local _version="$1"
-  local _destination="$2"
-
-  local _download_url="$REPO_URL/releases/download/app/$_version/hysteria-$OPERATING_SYSTEM-$ARCHITECTURE"
-  echo "Downloading hysteria binary: $_download_url ..."
-  if ! curl -R -H 'Cache-Control: no-cache' "$_download_url" -o "$_destination"; then
-    error "Download failed, please check your network and try again."
-    return 11
-  fi
-  return 0
-}
-
-check_update() {
-  # RETURN VALUE
-  # 0: update available
-  # 1: installed version is latest
-
-  echo -ne "Checking for installed version ... "
-  local _installed_version="$(get_installed_version)"
-  if [[ -n "$_installed_version" ]]; then
-    echo "$_installed_version"
-  else
-    echo "not installed"
-  fi
-
-  echo -ne "Checking for latest version ... "
-  local _latest_version="$(get_latest_version)"
-  if [[ -n "$_latest_version" ]]; then
-    echo "$_latest_version"
-    VERSION="$_latest_version"
-  else
-    echo "failed"
-    return 1
-  fi
-
-  local _vercmp="$(vercmp "$_installed_version" "$_latest_version")"
-  if [[ "$_vercmp" -lt 0 ]]; then
-    return 0
-  fi
-
-  return 1
-}
-
-
-###
-# ENTRY
-###
-
-perform_install_hysteria_binary() {
-  if [[ -n "$LOCAL_FILE" ]]; then
-    note "Performing local install: $LOCAL_FILE"
-
-    echo -ne "Installing hysteria executable ... "
-
-    if install -Dm755 "$LOCAL_FILE" "$EXECUTABLE_INSTALL_PATH"; then
-      echo "ok"
+    if [[ -n $local_file ]]; then
+        candidate=$local_file
+        expected=$(digest "$candidate")
     else
-      exit 2
+        if [[ -z $version ]]; then
+            version=$(latest_version)
+            if [[ -n $current && $version != "$current" ]] && ! is_older "$current" "$version"; then
+                printf '当前版本 %s 高于最新稳定版 %s，已保留。\n' "$current" "$version"
+                return 0
+            fi
+        fi
+        fetch_manifest
+        candidate=$work/hysteria
     fi
-
-    return
-  fi
-
-  local _tmpfile=$(mktemp)
-
-  if ! download_hysteria "$VERSION" "$_tmpfile"; then
-    rm -f "$_tmpfile"
-    exit 11
-  fi
-
-  echo -ne "Installing hysteria executable ... "
-
-  if install -Dm755 "$_tmpfile" "$EXECUTABLE_INSTALL_PATH"; then
-    echo "ok"
-  else
-    exit 13
-  fi
-
-  rm -f "$_tmpfile"
-}
-
-perform_remove_hysteria_binary() {
-  remove_file "$EXECUTABLE_INSTALL_PATH"
-}
-
-perform_install_hysteria_example_config() {
-  install_content -Dm644 "$(tpl_etc_hysteria_config_yaml)" "$CONFIG_DIR/config.yaml" ""
-}
-
-perform_install_hysteria_systemd() {
-  if [[ "x$FORCE_NO_SYSTEMD" == "x2" ]]; then
-    return
-  fi
-
-  install_content -Dm644 "$(tpl_hysteria_server_service)" "$SYSTEMD_SERVICES_DIR/hysteria-server.service" "1"
-  install_content -Dm644 "$(tpl_hysteria_server_x_service)" "$SYSTEMD_SERVICES_DIR/hysteria-server@.service" "1"
-
-  systemctl daemon-reload
-}
-
-perform_remove_hysteria_systemd() {
-  remove_file "$SYSTEMD_SERVICES_DIR/hysteria-server.service"
-  remove_file "$SYSTEMD_SERVICES_DIR/hysteria-server@.service"
-
-  systemctl daemon-reload
-}
-
-perform_install_hysteria_home_legacy() {
-  if ! is_user_exists "$HYSTERIA_USER"; then
-    echo -ne "Creating user $HYSTERIA_USER ... "
-    useradd -r -d "$HYSTERIA_HOME_DIR" -m "$HYSTERIA_USER"
-    echo "ok"
-  fi
-}
-
-perform_install() {
-  local _is_frash_install
-  local _is_upgrade_from_hysteria1
-  if ! is_hysteria_installed; then
-    _is_frash_install=1
-  elif is_hysteria1_version "$(get_installed_version)"; then
-    _is_upgrade_from_hysteria1=1
-  fi
-
-  local _is_update_required
-
-  if [[ -n "$LOCAL_FILE" ]] || [[ -n "$VERSION" ]] || check_update; then
-    _is_update_required=1
-  fi
-
-  if [[ "x$FORCE" == "x1" ]]; then
-    if [[ -z "$_is_update_required" ]]; then
-      note "Option '--force' detected, re-install even if installed version is the latest."
+    if [[ -n $current && $force == 0 && -f $CONFIG && ( $use_systemd == 0 || ( -f $UNIT && -f $TEMPLATE ) ) ]]; then
+        if [[ $(digest "$BINARY") == "$expected" && ( -z $version || $current == "$version" ) ]]; then
+            printf '内核版本 %s 和摘要均相同，已跳过重装。\n' "$current"
+            return 0
+        fi
     fi
-    _is_update_required=1
-  fi
-
-  if [[ -z "$_is_update_required" ]]; then
-    echo "$(tgreen)Installed version is up-to-date, there is nothing to do.$(treset)"
-    return
-  fi
-
-  if is_hysteria1_version "$VERSION"; then
-    error "This script can only install Hysteria 2."
-    exit 95
-  fi
-
-  perform_install_hysteria_binary
-  perform_install_hysteria_example_config
-  perform_install_hysteria_home_legacy
-  perform_install_hysteria_systemd
-
-  if [[ -n "$_is_frash_install" ]]; then
-    echo
-    echo -e "$(tbold)Congratulation! Hysteria 2 has been successfully installed on your server.$(treset)"
-    echo
-    echo -e "What's next?"
-    echo
-    echo -e "\t+ Take a look at the differences between Hysteria 2 and Hysteria 1 at https://hysteria.network/docs/misc/2-vs-1/"
-    echo -e "\t+ Check out the quick server config guide at $(tblue)https://hysteria.network/docs/getting-started/Server/$(treset)"
-    echo -e "\t+ Edit server config file at $(tred)$CONFIG_DIR/config.yaml$(treset)"
-    echo -e "\t+ Start your hysteria server with $(tred)systemctl start hysteria-server.service$(treset)"
-    echo -e "\t+ Configure hysteria start on system boot with $(tred)systemctl enable hysteria-server.service$(treset)"
-    echo
-  elif [[ -n "$_is_upgrade_from_hysteria1" ]]; then
-    echo -e "Skip automatic service restart due to $(tred)incompatible$(treset) upgrade."
-    echo
-    echo -e "$(tbold)Hysteria has been successfully update to $VERSION from Hysteria 1.$(treset)"
-    echo
-    echo -e "$(tred)Hysteria 2 uses a completely redesigned protocol & config, which is NOT compatible with the version 1.x.x in any way.$(treset)"
-    echo
-    echo -e "\t+ Take a look at the behavior changes in Hysteria 2 at $(tblue)https://hysteria.network/docs/misc/2-vs-1/$(treset)"
-    echo -e "\t+ Check out the quick server configuration guide for Hysteria 2 at $(tblue)https://hysteria.network/docs/getting-started/Server/$(treset)"
-    echo -e "\t+ Migrate server config file to the Hysteria 2 at $(tred)$CONFIG_DIR/config.yaml$(treset)"
-    echo -e "\t+ Start your hysteria server with $(tred)systemctl restart hysteria-server.service$(treset)"
-    echo -e "\t+ Configure hysteria start on system boot with $(tred)systemctl enable hysteria-server.service$(treset)"
-  else
-    restart_running_services
-
-    echo
-    echo -e "$(tbold)Hysteria has been successfully update to $VERSION.$(treset)"
-    echo
-    echo -e "Check out the latest changelog $(tblue)https://github.com/apernet/hysteria/blob/master/CHANGELOG.md$(treset)"
-    echo
-  fi
+    if [[ -z $local_file ]]; then
+        fetch -o "$candidate" "$RELEASES/download/app/$version/hysteria-linux-$arch"
+    fi
+    transaction=1
+    make_directory "${BINARY%/*}" 0755
+    stage=$(mktemp "$BINARY.tmp.XXXXXXXX")
+    install -m 0700 -- "$candidate" "$stage"
+    [[ $(digest "$stage") == "$expected" ]] || die '内核 SHA-256 校验失败。'
+    actual=$(binary_version "$stage") || die '无法运行新内核或版本不属于 Hysteria 2。'
+    [[ -z $version || $actual == "$version" ]] || die '发布版本与实际内核版本不一致。'
+    if (( use_systemd )); then
+        read_active_units
+    fi
+    if [[ ! -f $CONFIG || ( $use_systemd == 1 && ( ! -f $UNIT || ! -f $TEMPLATE ) ) ]]; then
+        resolve_identity
+    fi
+    chmod 0755 "$stage"
+    publish "$BINARY"
+    install_example
+    if (( use_systemd )); then
+        install_unit "$UNIT" config
+        install_unit "$TEMPLATE" '%i'
+        systemctl daemon-reload
+        restore_running=1
+        for unit in "${active_units[@]}"; do
+            restart_unit "$unit" || die "服务 $unit 重启失败。"
+        done
+    fi
+    transaction=0
+    printf 'Hysteria %s 安装完成。\n' "$actual"
+    if (( use_systemd && ! ${#active_units[@]} )); then
+        printf '查看配置 %s，确认后可运行 systemctl start %s。\n' "$CONFIG" "$SERVICE"
+    fi
 }
 
-perform_remove() {
-  perform_remove_hysteria_binary
-  stop_running_services
-  perform_remove_hysteria_systemd
-
-  echo
-  echo -e "$(tbold)Congratulation! Hysteria has been successfully removed from your server.$(treset)"
-  echo
-  echo -e "You still need to remove configuration files and ACME certificates manually with the following commands:"
-  echo
-  echo -e "\t$(tred)rm -rf "$CONFIG_DIR"$(treset)"
-  if [[ "x$HYSTERIA_USER" != "xroot" ]]; then
-    echo -e "\t$(tred)userdel -r "$HYSTERIA_USER"$(treset)"
-  fi
-  if [[ "x$FORCE_NO_SYSTEMD" != "x2" ]]; then
-    echo
-    echo -e "You still might need to disable all related systemd services with the following commands:"
-    echo
-    echo -e "\t$(tred)rm -f /etc/systemd/system/multi-user.target.wants/hysteria-server.service$(treset)"
-    echo -e "\t$(tred)rm -f /etc/systemd/system/multi-user.target.wants/hysteria-server@*.service$(treset)"
-    echo -e "\t$(tred)systemctl daemon-reload$(treset)"
-  fi
-  echo
-}
-
-perform_check_update() {
-  if check_update; then
-    echo
-    echo -e "$(tbold)Update available: $VERSION$(treset)"
-    echo
-    echo -e "$(tgreen)You can download and install the latest version by execute this script without any arguments.$(treset)"
-    echo
-  else
-    echo
-    echo "$(tgreen)Installed version is up-to-date.$(treset)"
-    echo
-  fi
+remove_server() {
+    local boot
+    if (( use_systemd )); then
+        read_active_units
+        check_shared_units
+        boot=not-found
+        if [[ -e $UNIT ]]; then
+            if ! boot=$(systemctl is-enabled "$SERVICE" 2>/dev/null); then
+                case $boot in
+                    disabled|static|indirect|masked|masked-runtime) ;;
+                    *) die '无法确认开机自启状态，已中止卸载。' ;;
+                esac
+            fi
+        fi
+    fi
+    transaction=1
+    if (( use_systemd )); then
+        case $boot in
+            enabled)
+                restore_boot=$boot
+                systemctl disable "$SERVICE" ;;
+            enabled-runtime)
+                restore_boot=$boot
+                systemctl disable --runtime "$SERVICE" ;;
+        esac
+        if (( ${#active_units[@]} )); then
+            restore_running=1
+            systemctl stop "$SERVICE"
+        fi
+        remove_file "$UNIT"
+        remove_file "$TEMPLATE"
+        systemctl daemon-reload
+    fi
+    remove_file "$BINARY"
+    transaction=0
+    printf '卸载完成，保留配置、证书和服务账号。\n'
 }
 
 main() {
-  parse_arguments "$@"
-
-  check_permission
-  check_environment
-  check_hysteria_user "hysteria"
-  check_hysteria_homedir "/var/lib/$HYSTERIA_USER"
-
-  case "$OPERATION" in
-    "install")
-      perform_install
-      ;;
-    "remove")
-      perform_remove
-      ;;
-    "check_update")
-      perform_check_update
-      ;;
-    *)
-      error "Unknown operation '$OPERATION'."
-      ;;
-  esac
+    parse_arguments "$@"
+    require_permissions "$@"
+    check_environment
+    if [[ $action == check ]]; then
+        check_updates
+        return 0
+    fi
+    work=$(mktemp -d /var/tmp/hysteria-install.XXXXXXXX)
+    trap finish EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [[ $action == remove ]]; then
+        remove_server
+    else
+        install_server
+    fi
 }
 
 main "$@"
-
-# vim:set ft=bash ts=2 sw=2 sts=2 et:
