@@ -48,6 +48,7 @@ import sys
 import tempfile
 import time
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
@@ -56,6 +57,7 @@ import yaml
 BASE = Path('/etc/hysteria')
 CONF = BASE / 'config.yaml'
 STATE = BASE / '.state'
+RESTORE = BASE / '.restore.json'
 CERTS = BASE / 'certs'
 CLIENT = Path('/root/hy')
 BACKUPS = Path('/var/backups/hysteria-manager')
@@ -280,13 +282,20 @@ def port(value):
 
 
 def split_ports(spec):
-    first, sep, span = spec.partition(',')
-    number = port(first)
-    if sep:
-        low, high = map(port, span.split('-'))
-        require(low < high, '末尾端口必须大于起始端口')
-        return number, (low, high)
-    return number, None
+    ranges = []
+    for part in spec.split(','):
+        lower, sep, upper = part.strip().partition('-')
+        low = port(lower)
+        high = port(upper) if sep else low
+        require(low <= high, '末尾端口不能小于起始端口')
+        ranges.append((low, high))
+    first = ranges[0][0]
+    return first, ranges if ranges != [(first, first)] else []
+
+
+def port_spec(number, ranges):
+    return ','.join(str(a) if a == b else '{}-{}'.format(a, b)
+                    for a, b in ranges) or str(number)
 
 
 def listen(config):
@@ -296,25 +305,36 @@ def listen(config):
     return host, main, span
 
 
+def check_ports(number, ranges):
+    pid = output('systemctl', 'show', '-p', 'MainPID', '--value', SERVICE) if active() else ''
+    for line in output('ss', '-Hulnp').splitlines():
+        owners = set(re.findall(r'pid=(\d+),', line))
+        if pid and pid != '0' and owners == {pid}:
+            continue
+        local = line.split()[3].rsplit(':', 1)[-1]
+        if local.isdecimal():
+            busy = int(local)
+            require(busy != number, '端口 {} 已占用'.format(busy))
+            require(not any(a <= busy <= b for a, b in ranges),
+                    '范围内已有 UDP 服务占用端口 {}'.format(busy))
+
+
 def pick_ports(config):
-    host, current, _ = listen(config)
-    busy = {int(x.split()[3].rsplit(':', 1)[1])
-            for x in output('ss', '-Huln').splitlines() if x.strip()}
+    host, current, ranges = listen(config)
+    note('当前端口  ' + port_spec(current, ranges))
+    note('也可直接输入端口组合，例如 443,8443,21000-21010')
     while True:
         try:
             raw = ask('UDP 主端口（回车随机）：')
-            number = port(raw) if raw else 2000 + secrets.randbelow(63536)
-            require(number not in busy or (CONF.exists() and number == current),
-                    '端口已占用')
-            spec = str(number)
-            if confirm('启用端口跳跃？'):
+            number, ranges = split_ports(raw or str(2000 + secrets.randbelow(63536)))
+            check_ports(number, ranges)
+            if not ranges and confirm('启用端口跳跃？'):
                 low = port(ask('起始端口：'))
                 high = port(ask('末尾端口：'))
                 require(low < high, '末尾端口必须大于起始端口')
-                require(not any(low <= n <= high and n != current for n in busy),
-                        '范围内已有 UDP 服务，请换一个范围')
-                spec += ',{}-{}'.format(low, high)
-            config['listen'] = host + ':' + spec
+                ranges = [(number, number), (low, high)]
+                check_ports(number, ranges)
+            config['listen'] = host + ':' + port_spec(number, ranges)
             return
         except ValueError as exc:
             print(exc)
@@ -459,20 +479,40 @@ def choose_addresses(previous):
     return ips
 
 
-def read_old_state():
-    if not STATE.exists():
+def read_old_state(path=None):
+    if path is None:
+        path = STATE
+    if not path.exists():
         return {}
-    text = STATE.read_text()
-    if text.lstrip().startswith('{'):
-        return json.loads(text)
-    # 兼容附件中的 KEY="value" 格式，只取元数据，不执行 shell 语句。
-    return dict(re.findall(r'^([A-Z0-9_]+)="([^"\n]*)"$', text, re.M))
+    try:
+        text = path.read_text()
+        if text.lstrip().startswith('{'):
+            state = json.loads(text)
+        else:
+            # 兼容 KEY="value" 格式，只取元数据，不执行 shell 语句。
+            state = dict(re.findall(r'^([A-Z0-9_]+)="([^"\n]*)"$', text, re.M))
+        require(state and isinstance(state.get('IPS', []), list), '无效状态')
+        for addr in state.get('IPS', []):
+            require(isinstance(addr, str), '无效地址')
+            ipaddress.ip_address(addr)
+        if state.get('DOMAIN'):
+            require(isinstance(state['DOMAIN'], str), '无效域名')
+            domain_name(state['DOMAIN'])
+        require(state.get('CERT_TYPE') in (None, '', 'self', 'custom', 'acme'), '无效证书类型')
+        if state.get('FIRSTPORT'):
+            port(state['FIRSTPORT'])
+            port(state['ENDPORT'])
+        return state
+    except (KeyError, ValueError, TypeError):
+        note('状态记录损坏，将从现有配置和节点文件恢复。原文件在替换前会备份。')
+        return {}
 
 
 def legacy_info(config):
     state = read_old_state()
     domain = state.get('DOMAIN')
     previous = list(state.get('IPS', []))
+    short_link = state.get('SHORT_LINK') is True
     old_span = None
     urls = CLIENT / 'url.txt'
     if urls.is_file():
@@ -490,12 +530,18 @@ def legacy_info(config):
                 continue
             if ip not in previous and not state.get('IPS'):
                 previous.append(ip)
-            old_span = old_span or span
-            domain = domain or parse_qs(urlsplit(line).query).get('sni', [''])[0]
+            if len(span) == 2 and span[0] == (number, number) and span[1][0] < span[1][1]:
+                old_span = old_span or span[1]
+            params = parse_qs(line.partition('?')[2].split('#')[0])
+            domain = domain or params.get('sni', [''])[0]
+            if 'SHORT_LINK' not in state and params.get('insecure') == ['1']:
+                short_link = 'pinSHA256' not in params
     if state.get('FIRSTPORT') and str(listen(config)[1]) == str(state.get('PORT')):
         old_span = (port(state['FIRSTPORT']), port(state['ENDPORT']))
     meta = {'DOMAIN': domain, 'CERT_TYPE': state.get('CERT_TYPE'), 'IPS': previous,
-            'SHORT_LINK': state.get('SHORT_LINK') is True}
+            'SHORT_LINK': short_link}
+    if isinstance(state.get('MANAGED'), dict):
+        meta['MANAGED'] = state['MANAGED']
     if old_span and not listen(config)[2]:
         meta['legacy'] = [listen(config)[1], *old_span]
     return meta
@@ -503,9 +549,13 @@ def legacy_info(config):
 
 def load_existing():
     require(CONF.is_file(), '未检测到服务端配置，请先安装')
-    config = yaml.safe_load(CONF.read_text())
+    text = CONF.read_text()
+    config = yaml.safe_load(text)
     require(isinstance(config, dict) and config.get('auth', {}).get('type') == 'password'
             and 'tls' in config, '自动迁移支持密码认证和文件证书，其他配置请使用仅更新内核')
+    if isinstance(config['auth'].get('password'), (bool, int, float)):
+        # 旧模板可能把数字密码写成裸值，从原文读取以保留前导零。
+        config['auth']['password'] = yaml.load(text, Loader=yaml.BaseLoader)['auth']['password']
     meta = legacy_info(config)
     domain = meta['DOMAIN']
     if not domain:
@@ -520,9 +570,87 @@ def load_existing():
         issuer = output('openssl', 'x509', '-in', cert, '-noout', '-issuer')
         subject = output('openssl', 'x509', '-in', cert, '-noout', '-subject')
         meta['CERT_TYPE'] = 'self' if issuer.partition('=')[2] == subject.partition('=')[2] else 'custom'
+        if meta['CERT_TYPE'] == 'custom' and (ACME_ROOT / meta['DOMAIN'] / 'acme.sh').is_file():
+            meta['CERT_TYPE'] = 'acme'
     if meta.get('legacy'):
         config['listen'] = config.get('listen', ':443') + ',{}-{}'.format(*meta['legacy'][1:])
     return config, meta
+
+
+CLIENT_NAMES = {'url.txt', 'url-nohop.txt', 'surge.txt', 'clash-meta.yaml',
+                'hy-client.yaml', 'hy-client.json'}
+FAMILY_FILES = {'hy-client-ipv{}.{}'.format(family, ext)
+                for family in (4, 6) for ext in ('yaml', 'json')}
+
+
+def file_digest(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def record_certificates(meta, *paths):
+    managed = meta.setdefault('MANAGED', {})
+    for path in paths:
+        # ACME 会定期替换证书内容，按受管理的部署路径识别。
+        managed[str(path)] = 'acme' if meta['CERT_TYPE'] == 'acme' else file_digest(path)
+
+
+def write_clients(tx, meta, files, links_only=False):
+    managed = meta.setdefault('MANAGED', {})
+    for name, text in files.items():
+        path = CLIENT / name
+        tx.save(path)
+        write(path, text)
+        managed[str(path)] = file_digest(path)
+    if not links_only:
+        for name in FAMILY_FILES.difference(files):
+            path = CLIENT / name
+            digest = managed.pop(str(path), None)
+            if digest and path.is_file() and not path.is_symlink() and file_digest(path) == digest:
+                tx.save(path)
+                path.unlink()
+
+
+def managed_files(config):
+    """旧版只认已知格式及当前证书，新版还需核对生成时的摘要。"""
+    require(not CLIENT.is_symlink() and not CERTS.is_symlink(), '请先检查客户端或证书目录的符号链接')
+    state = read_old_state()
+    managed = state.get('MANAGED')
+    if not isinstance(managed, dict):
+        managed = {}
+    files = []
+    for name in sorted(CLIENT_NAMES | FAMILY_FILES):
+        path = CLIENT / name
+        if not path.is_file() or path.is_symlink():
+            continue
+        digest = managed.get(str(path))
+        if digest:
+            if file_digest(path) == digest:
+                files.append(path)
+        elif name in CLIENT_NAMES and 'MANAGED' not in state:
+            # 兼容旧节点尚未记录摘要的输出，避免删除碰巧同名的其他文件。
+            text = path.read_text(errors='replace')
+            if name.startswith('url'):
+                known = text.startswith('hysteria2://') and 'Studio-Hysteria2' in text
+            elif name == 'surge.txt':
+                known = text.startswith(('HY2-ipv', '# 密码含分隔符'))
+            elif name == 'clash-meta.yaml':
+                known = 'Studio-Hysteria2' in text and 'hysteria2' in text
+            else:
+                known = all(key in text for key in ('server', 'auth', '127.0.0.1:5080', 'fastOpen'))
+            if known:
+                files.append(path)
+    tls = config.get('tls') or {}
+    for path in CERTS.iterdir() if CERTS.is_dir() else ():
+        if path.suffix not in ('.crt', '.key') or not path.is_file() or path.is_symlink():
+            continue
+        digest = managed.get(str(path))
+        if digest:
+            if digest == 'acme' or file_digest(path) == digest:
+                files.append(path)
+        elif 'MANAGED' not in state and isinstance(tls, dict) and str(path) in (tls.get('cert'), tls.get('key')):
+            if path.stem in ('self', 'custom', state.get('DOMAIN')):
+                files.append(path)
+    return files
 
 
 def client_files(config, meta, cert_bytes):
@@ -530,7 +658,7 @@ def client_files(config, meta, cert_bytes):
     ips = meta['IPS']
     require(ips, '缺少客户端 IP')
     _, number, span = listen(config)
-    spec = str(number) + (',{}-{}'.format(*span) if span else '')
+    spec = port_spec(number, span)
     auth = config['auth']['password']
     require(isinstance(auth, str) and auth, '请将服务端密码设为非空字符串')
     obfs = config.get('obfs', {})
@@ -549,6 +677,7 @@ def client_files(config, meta, cert_bytes):
     if key:
         query.update({'obfs': 'salamander', 'obfs-password': key})
     links, single, surge = [], [], []
+    proxies, files = [], {}
     for ip in ips:
         version = ipaddress.ip_address(ip).version
         host = '[{}]'.format(ip) if version == 6 else ip
@@ -559,6 +688,23 @@ def client_files(config, meta, cert_bytes):
         links.append(prefix + spec + suffix)
         if span:
             links.append(single[-1])
+        client = {'server': host + ':' + spec, 'auth': auth, 'tls': tls, 'quic': QUIC,
+                  'fastOpen': True, 'socks5': {'listen': '127.0.0.1:5080'},
+                  'transport': {'udp': {'hopInterval': '30s'}}}
+        proxy = {'name': label if len(ips) > 1 else 'Studio-Hysteria2',
+                 'type': 'hysteria2', 'server': ip, 'port': number,
+                 'password': auth, 'sni': domain, 'skip-cert-verify': insecure}
+        if insecure:
+            proxy['fingerprint'] = pin
+        if span:
+            proxy['ports'] = spec
+        if key:
+            client['obfs'] = obfs
+            proxy.update({'obfs': 'salamander', 'obfs-password': key})
+        proxies.append(proxy)
+        for ext, text in [('yaml', yaml_text(client)), ('json', data_text(client))]:
+            files.setdefault('hy-client.' + ext, text)
+            files['hy-client-ipv{}.{}'.format(version, ext)] = text
         if any(c in auth for c in '\r\n') or ('"' in auth and ',' in auth):
             surge.append('# 密码含分隔符，无法可靠导出 Surge。请修改密码。')
             continue
@@ -570,28 +716,15 @@ def client_files(config, meta, cert_bytes):
         if key:
             line += ', salamander-password=' + key
         if span:
-            line += ', port-hopping={};{}-{}'.format(number, *span)
+            line += ', port-hopping=' + spec.replace(',', ';')
         surge.append(line)
-    main = ips[0]
-    server = ('[{}]'.format(main) if ':' in main else main) + ':' + spec
-    client = {'server': server, 'auth': auth, 'tls': tls, 'quic': QUIC, 'fastOpen': True,
-              'socks5': {'listen': '127.0.0.1:5080'}, 'transport': {'udp': {'hopInterval': '30s'}}}
-    proxy = {'name': 'Studio-Hysteria2', 'type': 'hysteria2', 'server': main,
-             'port': number, 'password': auth, 'sni': domain, 'skip-cert-verify': insecure}
-    if insecure:
-        proxy['fingerprint'] = pin
-    if span:
-        proxy['ports'] = '{}-{}'.format(*span)
-    if key:
-        client['obfs'] = obfs
-        proxy.update({'obfs': 'salamander', 'obfs-password': key})
     clash = {'mixed-port': 7890, 'allow-lan': False, 'mode': 'rule', 'log-level': 'info',
-             'ipv6': True, 'proxies': [proxy],
-             'proxy-groups': [{'name': 'Proxy', 'type': 'select', 'proxies': [proxy['name']]}],
+             'ipv6': True, 'proxies': proxies,
+             'proxy-groups': [{'name': 'Proxy', 'type': 'select', 'proxies': [p['name'] for p in proxies]}],
              'rules': ['GEOIP,CN,DIRECT', 'MATCH,Proxy']}
-    return {'url.txt': '\n'.join(links) + '\n', 'url-nohop.txt': '\n'.join(single) + '\n',
-            'surge.txt': '\n'.join(surge) + '\n', 'clash-meta.yaml': yaml_text(clash),
-            'hy-client.yaml': yaml_text(client), 'hy-client.json': data_text(client)}
+    files.update({'url.txt': '\n'.join(links) + '\n', 'url-nohop.txt': '\n'.join(single) + '\n',
+                  'surge.txt': '\n'.join(surge) + '\n', 'clash-meta.yaml': yaml_text(clash)})
+    return files
 
 RELEASES = 'https://github.com/HyNetworks/hysteria/releases'
 CURL = ('curl', '-q', '-fsSL', '--proto', '=https', '--proto-redir', '=https',
@@ -621,7 +754,7 @@ def version(path):
     return tuple(map(int, match.group(1).split('.')))
 
 
-def fetch_binary(tmp):
+def fetch_binary(tmp, skip_identical=False):
     arch = {'amd64': 'amd64', 'x86_64': 'amd64', 'aarch64': 'arm64', 'arm64': 'arm64',
             'i386': '386', 'i686': '386', 'armv5tel': 'armv5', 'armv6l': 'arm',
             'armv7l': 'arm', 's390x': 's390x', 'mipsel': 'mipsle', 'mipsle': 'mipsle',
@@ -644,6 +777,9 @@ def fetch_binary(tmp):
     name = 'hysteria-linux-' + arch
     digest = re.search(r'^([0-9a-f]{64})\s+\*?(?:build/)?' + name + r'$', hashes, re.M)
     require(digest, '发布包缺少对应架构的校验值')
+    if (skip_identical and BINARY.is_file() and version(BINARY) == target
+            and file_digest(BINARY) == digest.group(1)):
+        return None
     print('下载并校验 Hysteria v' + tag)
     return download(base + name, tmp / name, digest.group(1)), target
 
@@ -664,6 +800,11 @@ def issue(domain):
     if not local.intersection(records):
         print('DNS 未匹配到当前主机。解析地址', sorted(records), '本机地址', sorted(local))
         require(confirm('仍要尝试申请？'), '已取消申请')
+    with mutation():
+        return issue_locked(domain, records)
+
+
+def issue_locked(domain, records):
     deb = bool(shutil.which('apt-get'))
     install_packages('socat', 'cron' if deb else 'cronie')
     run('systemctl', 'enable', '--now', 'cron' if deb else 'crond')
@@ -722,7 +863,7 @@ def choose_cert(config, meta, tmp):
         raise ValueError('证书选项无效')
     meta.update(DOMAIN=domain, CERT_TYPE=kind,
                 SHORT_LINK=kind == 'self' and choose_short_link(config))
-    config['tls'] = {'cert': str(cert), 'key': str(key)}
+    config.setdefault('tls', {}).update(cert=str(cert), key=str(key))
 
 
 def certificate(config, meta):
@@ -740,14 +881,20 @@ def certificate(config, meta):
 def renewal(config, meta):
     domain = meta['DOMAIN']
     home = ACME_ROOT / domain
-    if meta['CERT_TYPE'] != 'acme' or not (home / 'acme.sh').is_file():
+    if meta['CERT_TYPE'] != 'acme':
         if CRON.exists():
             CRON.unlink()
         return
+    require((home / 'acme.sh').is_file(), '缺少 ACME 工具，无法部署续期任务')
     run(home / 'acme.sh', '--home', home, '--install-cert', '--ecc', '-d', domain,
         '--key-file', config['tls']['key'], '--fullchain-file', config['tls']['cert'],
         '--reloadcmd', 'systemctl try-restart hysteria-server')
-    write(CRON, '23 3 * * * root /usr/bin/flock -n /run/hysteria-manager.lock '
+    schedule_renewal(domain)
+
+
+def schedule_renewal(domain):
+    home = ACME_ROOT / domain_name(domain)
+    write(CRON, '23 3 * * * root /usr/bin/flock -w 1800 /run/hysteria-manager.lock '
           '{0}/acme.sh --cron --home {0}\n'.format(home), 0o600)
 
 
@@ -759,7 +906,7 @@ def wait_service(config):
     number = None
     if config is not None:
         _, main, span = listen(config)
-        number = min(main, span[0]) if span else main
+        number = min(low for low, _ in span) if span else main
     for _ in range(20):
         time.sleep(0.25)
         if not active():
@@ -772,6 +919,37 @@ def wait_service(config):
                 if active() and pid == output('systemctl', 'show', '-p', 'MainPID', '--value', SERVICE):
                     return
     raise RuntimeError('服务未正常监听，请查看 journalctl -u hysteria-server -n 30')
+
+
+def snapshot():
+    paths = [CONF, STATE, RESTORE, BINARY, UNIT, TEMPLATE, CRON, CLIENT, CERTS]
+    for folder in (CLIENT, CERTS):
+        if folder.is_dir() and not folder.is_symlink():
+            paths.extend(sorted(folder.iterdir()))
+    result = {}
+    for path in paths:
+        try:
+            st = path.lstat()
+            result[path] = (st.st_ino, st.st_size, st.st_ctime_ns)
+        except FileNotFoundError:
+            pass
+    return result
+
+
+initial_snapshot = None
+
+
+@contextmanager
+def mutation():
+    # 选择菜单或下载内核时不占用续期锁。提交前防止覆盖另一个会话的新配置。
+    with open('/run/hysteria-manager.lock', 'a') as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RuntimeError('管理操作或证书续期正在运行，请稍后重试')
+        require(initial_snapshot is None or initial_snapshot == snapshot(),
+                '操作期间配置或证书已变更，请重新打开菜单')
+        yield
 
 
 class Transaction:
@@ -819,9 +997,24 @@ class Transaction:
 
         if self.restart:
             run('systemctl', 'stop', SERVICE, check=False)
+        for path, st in self.dirs.items():
+            if st and not path.exists():
+                restore(path.mkdir)
         for path, old in reversed(list(self.files.items())):
             if old:
-                restore(run, 'cp', '-a', '--remove-destination', old, path)
+                if old.is_dir():
+                    restore(run, 'cp', '-a', '--remove-destination', str(old) + '/.', path)
+                    restore(run, 'diff', '-qr', old, path)
+                else:
+                    restore(run, 'cp', '-a', '--remove-destination', old, path)
+                    restore(run, 'cmp', '-s', old, path)
+                try:
+                    saved, restored = old.stat(), path.stat()
+                    if (saved.st_uid, saved.st_gid, saved.st_mode) != (
+                            restored.st_uid, restored.st_gid, restored.st_mode):
+                        failures.append('权限未恢复：' + str(path))
+                except OSError as err:
+                    failures.append(str(err))
             elif path.is_file():
                 restore(path.unlink)
         for path, st in reversed(list(self.dirs.items())):
@@ -893,8 +1086,11 @@ def install_core(tx, tmp, release):
 def update(tmp):
     require(BINARY.is_file() and CONF.is_file() and ok('systemctl', 'cat', SERVICE),
             '未检测到完整安装，请选择安装 → 重新配置')
-    release = fetch_binary(tmp)
-    with Transaction() as tx:
+    release = fetch_binary(tmp, skip_identical=True)
+    if release is None:
+        print('已是最新版，内核 SHA-256 一致，已跳过重装和重启。')
+        return
+    with mutation(), Transaction() as tx:
         tx.save(CONF, STATE)
         tx.restart = True
         install_core(tx, tmp, release)
@@ -904,7 +1100,7 @@ def update(tmp):
     print('内核更新完成，已保留配置和服务启停状态。')
 
 
-def apply_config(tmp, config, meta, fresh=False, install=False, new_cert=False):
+def apply_config(tmp, config, meta, fresh=False, install=False, new_cert=False, recovery=None):
     if listen(config)[2]:
         if not shutil.which('nft') and not (shutil.which('iptables') and shutil.which('ip6tables')):
             install_packages('nftables')
@@ -930,10 +1126,12 @@ def apply_config(tmp, config, meta, fresh=False, install=False, new_cert=False):
     server = yaml_text(config)
     clients = client_files(config, meta, cert)
     release = fetch_binary(tmp) if install else None
-    with Transaction() as tx:
+    with mutation(), Transaction() as tx:
+        if install or not CONF.is_file() or yaml.safe_load(CONF.read_text()).get('listen') != config.get('listen'):
+            check_ports(*listen(config)[1:])
         for path in (BASE, CERTS, CLIENT):
             tx.save_dir(path)
-        tx.save(CONF, STATE, cert_path, key_path, CRON, *(CLIENT / name for name in clients))
+        tx.save(CONF, STATE, cert_path, key_path, CRON, RESTORE)
         if install:
             tx.restart = True
             install_core(tx, tmp, release)
@@ -943,35 +1141,63 @@ def apply_config(tmp, config, meta, fresh=False, install=False, new_cert=False):
         directory(CLIENT)
         write(cert_path, cert, 0o640, gid)
         write(key_path, key, 0o640, gid)
+        if recovery is not None and yaml.safe_load(CONF.read_text()) == config:
+            server = CONF.read_bytes()
         write(CONF, server, 0o640, gid)
         check_readable(config)
-        tx.restart = True
+        should_run = tx.running or fresh
+        if recovery is not None:
+            should_run = recovery.get('running') is not False
+        tx.restart = should_run or tx.restart
         remove_old_rules(tx, legacy)
-        run('systemctl', 'restart', SERVICE)
-        wait_service(config)
+        if should_run:
+            run('systemctl', 'restart', SERVICE)
+            wait_service(config)
         if new_cert:
             renewal(config, meta)
-            wait_service(config)
-        if fresh:
+            if should_run:
+                wait_service(config)
+        elif meta['CERT_TYPE'] == 'acme' and CRON.is_file() and '-n /run/hysteria-manager.lock' in CRON.read_text():
+            schedule_renewal(meta['DOMAIN'])
+        if recovery is not None:
+            run('systemctl', 'enable' if recovery.get('enabled') is not False else 'disable', SERVICE)
+            if meta['CERT_TYPE'] == 'acme':
+                if (ACME_ROOT / meta['DOMAIN'] / 'acme.sh').is_file():
+                    schedule_renewal(meta['DOMAIN'])
+                else:
+                    note('ACME 工具缺失，请通过 4 → 3 恢复续期。')
+        elif fresh:
             run('systemctl', 'enable', SERVICE)
-        for name, text in clients.items():
-            write(CLIENT / name, text)
+        if install and RESTORE.exists():
+            RESTORE.unlink()
+        record_certificates(meta, cert_path, key_path)
+        write_clients(tx, meta, clients)
         write(STATE, data_text(meta))
-    print('服务已启动并通过 UDP 监听检查。客户端配置已同步到', CLIENT)
+    print('服务已通过 UDP 监听检查。' if should_run else '服务保持停止，下次启动生效。')
+    print('客户端配置已同步到', CLIENT)
 
 
 def install_menu(tmp):
     legacy = None
     fresh = not CONF.exists()
     if not fresh:
+        missing = not BINARY.is_file() or not ok('systemctl', 'cat', SERVICE)
         choice = menu('检测到已有配置', [
-            ('1', '仅更新内核'),
+            ('1', '按原配置恢复安装' if missing else '仅更新内核'),
             ('2', '备份并重新配置'),
             None,
             ('3', '取消'),
         ], default='1')
         if choice == '1':
-            update(tmp)
+            if missing:
+                config, meta = load_existing()
+                recovery = read_old_state(RESTORE)
+                if not recovery:
+                    note('缺少原启停记录，恢复后默认启动并开启自启。')
+                apply_config(tmp, config, meta, install=True, recovery=recovery)
+                show()
+            else:
+                update(tmp)
             return
         if choice != '2':
             return
@@ -980,6 +1206,10 @@ def install_menu(tmp):
             legacy = existing.get('legacy')
     config = {'listen': ':443', 'quic': QUIC}
     meta = {'legacy': legacy}
+    if not fresh:
+        managed = read_old_state().get('MANAGED')
+        if isinstance(managed, dict):
+            meta['MANAGED'] = managed
     pick_ports(config)
     config['auth'] = {'type': 'password', 'password': password()}
     set_site(config)
@@ -1010,12 +1240,19 @@ def edit_share_links(config, meta):
 def refresh_clients(config, meta, links_only=False):
     files = client_files(config, meta, Path(config['tls']['cert']).read_bytes())
     names = ('url.txt', 'url-nohop.txt') if links_only else files.keys()
-    with Transaction() as tx:
+    with mutation(), Transaction() as tx:
         tx.save_dir(CLIENT)
-        tx.save(STATE, *(CLIENT / name for name in names))
+        tx.save(STATE)
         directory(CLIENT)
-        for name in names:
-            write(CLIENT / name, files[name])
+        if 'MANAGED' not in meta:
+            # 旧版首次只修改分享格式时，也要保留其余已生成文件的归属。
+            meta['MANAGED'] = {}
+            for path in managed_files(config):
+                if path.parent == CERTS:
+                    record_certificates(meta, path)
+                else:
+                    meta['MANAGED'][str(path)] = file_digest(path)
+        write_clients(tx, meta, {name: files[name] for name in names}, links_only)
         write(STATE, data_text(meta))
     return files
 
@@ -1102,6 +1339,11 @@ def manage():
         None,
         ('0', '退出'),
     ], status=service_status())
+    with mutation():
+        service_action(action)
+
+
+def service_action(action):
     if action == '4':
         enabled = ok('systemctl', 'is-enabled', '--quiet', SERVICE)
         run('systemctl', 'disable' if enabled else 'enable', SERVICE)
@@ -1116,15 +1358,27 @@ def manage():
 def uninstall(tmp):
     if not confirm('卸载服务和内核？', danger=True):
         return
-    print('  ' + paint('清理范围包括配置、专用证书和客户端文件。', YELLOW))
+    print('  ' + paint('清理服务配置及可识别的证书和客户端文件，保留其他文件。', YELLOW))
     purge = confirm('同时删除这些文件？', danger=True)
     script = installer(tmp)
     legacy = None
-    if CONF.is_file() and ((CLIENT / 'url.txt').exists() or STATE.exists()):
-        meta = legacy_info(yaml.safe_load(CONF.read_text()))
-        legacy = meta.get('legacy')
-    with Transaction() as tx:
-        tx.save(BINARY, UNIT, TEMPLATE, CRON)
+    config = {}
+    if CONF.is_file():
+        try:
+            config = yaml.safe_load(CONF.read_text())
+            legacy = legacy_info(config).get('legacy')
+        except (ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError):
+            note('原配置无法识别，将保留无法确认归属的证书和旧端口规则。')
+            config = {}
+    with mutation(), Transaction() as tx:
+        tx.save(BINARY, UNIT, TEMPLATE, CRON, RESTORE)
+        if purge:
+            cleanup = managed_files(config)
+            for path in (CERTS, CLIENT):
+                tx.save_dir(path)
+            tx.save(CONF, STATE, *cleanup)
+        elif CONF.is_file() and not RESTORE.exists():
+            write(RESTORE, data_text({'running': tx.running, 'enabled': tx.enabled}))
         tx.restart = True
         if tx.enabled:
             run('systemctl', 'disable', SERVICE)
@@ -1136,22 +1390,20 @@ def uninstall(tmp):
         if CRON.is_file():
             CRON.unlink()
         if purge:
-            tx.save(CONF, STATE, CERTS, CLIENT)
-            for path in (CONF, STATE):
+            for path in [CONF, STATE, RESTORE] + cleanup:
                 if path.exists():
                     path.unlink()
             for path in (CERTS, CLIENT):
-                if path.is_dir():
-                    shutil.rmtree(str(path))
+                if path.is_dir() and not any(path.iterdir()):
+                    path.rmdir()
+                elif path.is_dir():
+                    note('保留其他文件：' + str(path))
     print('卸载完成。备份与 ACME 账户资料保留。')
 
 
 def main():
-    with open('/run/hysteria-manager.lock', 'w') as lock, tempfile.TemporaryDirectory() as tmp:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise RuntimeError('另一次管理操作正在运行')
+    global initial_snapshot
+    with tempfile.TemporaryDirectory() as tmp:
         action = menu('管理菜单', [
             ('1', '安装或重新配置'),
             ('2', '卸载 Hysteria 2'),
@@ -1164,6 +1416,7 @@ def main():
             ('0', '退出'),
         ], danger='2', status=service_status())
         if action in ('1', '2', '4', '6'):
+            initial_snapshot = snapshot()
             {'1': install_menu, '2': uninstall, '4': edit, '6': update}[action](Path(tmp))
         elif action == '3':
             manage()
