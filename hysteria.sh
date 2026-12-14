@@ -12,7 +12,7 @@ command -v curl >/dev/null || packages+=(curl)
 command -v openssl >/dev/null || packages+=(openssl)
 command -v runuser >/dev/null || packages+=(util-linux)
 if command -v apt-get >/dev/null; then
-    command -v ss >/dev/null || packages+=(iproute2)
+    command -v ss >/dev/null && command -v ip >/dev/null || packages+=(iproute2)
     /usr/bin/python3 -I -c 'import yaml' 2>/dev/null || packages+=(python3 python3-yaml)
     if (( ${#packages[@]} )); then
         apt-get update
@@ -20,7 +20,7 @@ if command -v apt-get >/dev/null; then
     fi
 elif command -v dnf >/dev/null || command -v yum >/dev/null; then
     pkg=$(command -v dnf || command -v yum)
-    command -v ss >/dev/null || packages+=(iproute)
+    command -v ss >/dev/null && command -v ip >/dev/null || packages+=(iproute)
     /usr/bin/python3 -I -c 'import yaml' 2>/dev/null || packages+=(python3 python3-pyyaml)
     if (( ${#packages[@]} )); then "$pkg" install -y "${packages[@]}"; fi
 else
@@ -95,6 +95,14 @@ def cells(text):
     return sum(2 if unicodedata.east_asian_width(c) in 'WF' else 1 for c in plain)
 
 
+def margin():
+    return ' ' * max(0, (shutil.get_terminal_size().columns - 50) // 2)
+
+
+def note(text):
+    print(margin() + '  ' + text)
+
+
 def panel(title, rows, status=None):
     """按终端显示列宽对齐左右两栏，窄屏时将右栏折到下一行。"""
     columns = shutil.get_terminal_size().columns
@@ -104,44 +112,50 @@ def panel(title, rows, status=None):
     inner = width - 2 - 2 * len(inset)
     edge = paint('│', '36')
     line = '─' * max(0, width - 2)
-    heading = ' Hysteria 2 '
-    tail = ' ' + title + ' '
-    space = width - 4 - cells(heading + tail)
+    pad = margin()
+    heading = paint('Hysteria 2', CYAN) + '  ' + paint(title, '1')
+    if cells(heading) > width - 6:
+        heading = paint(title, CYAN)
     print()
-    if framed and space >= 1:
-        print(paint('╭─', '36') + paint(heading, CYAN) + paint('─' * space, '36')
-              + paint(tail, '1') + paint('─╮', '36'))
-    elif framed:
-        print(paint('╭─', '36') + paint(tail, CYAN)
-              + paint('─' * (width - 3 - cells(tail)) + '╮', '36'))
+    if framed:
+        space = width - 4 - cells(heading)
+        print(pad + paint('╭' + '─' * (space // 2), '36') + ' ' + heading + ' '
+              + paint('─' * (space - space // 2) + '╮', '36'))
     else:
         print(paint(title, CYAN))
 
     def row(left, right=''):
         if not framed:
-            print((left + '  ' + right).rstrip())
+            print(left or right)
+            if left and right:
+                print('    ' + right)
             return
         gap = inner - cells(left) - cells(right)
         if left and right and gap < 1:
             row(left)
             row('', right)
             return
-        print(edge + inset + left + ' ' * gap + right + inset + edge)
+        print(pad + edge + inset + left + ' ' * gap + right + inset + edge)
 
     if status:
-        row(*status)
-        print(paint('├' + line + '┤', '36') if framed else '')
+        if sum(map(cells, status)) + 2 > inner:
+            for item in status:
+                if item:
+                    row(item)
+        else:
+            row(*status)
+        print(pad + paint('├' + line + '┤', '36') if framed else '')
     for entry in rows:
         if entry is None:
             row(paint('─' * inner, DIM))
         else:
             row(*entry)
     if framed:
-        print(paint('╰' + line + '╯', '36'))
+        print(pad + paint('╰' + line + '╯', '36'))
 
 
 def ask(prompt, default=''):
-    return input(paint('  › ', CYAN) + prompt.rstrip() + ' ').strip() or default
+    return input(margin() + paint('  › ', CYAN) + prompt.rstrip() + ' ').strip() or default
 
 
 def confirm(question, default=False, danger=False, options=None):
@@ -153,7 +167,7 @@ def confirm(question, default=False, danger=False, options=None):
             rows.append((paint('[' + letter + '] ', GREEN) + text, badge))
         panel(question, rows)
     else:
-        print('  ' + paint(question, RED if danger else '1'))
+        note(paint(question, RED if danger else '1'))
     hint = '[Y/N]  默认 ' + key + '：'
     while True:
         answer = ask(paint(hint, CYAN)).upper()
@@ -161,7 +175,7 @@ def confirm(question, default=False, danger=False, options=None):
             return default
         if answer in ('Y', 'N'):
             return answer == 'Y'
-        print('  ' + paint('请输入 Y 或 N，回车使用默认值。', YELLOW))
+        note(paint('请输入 Y 或 N，回车使用默认值。', YELLOW))
 
 
 def menu(title, rows, default='', danger='', status=None):
@@ -185,7 +199,7 @@ def menu(title, rows, default='', danger='', status=None):
         answer = ask(prompt, default)
         if answer in choices:
             return answer
-        print('  ' + paint('选项无效，请重新输入。', YELLOW))
+        note(paint('选项无效，请重新输入。', YELLOW))
 
 
 def switch_status(enabled):
@@ -194,14 +208,15 @@ def switch_status(enabled):
 
 def service_status():
     if not BINARY.is_file():
-        return ('服务  ' + paint('尚未安装', YELLOW), '')
-    state = paint('运行中', GREEN) if active() else paint('已停止', YELLOW)
+        return ('当前服务  ' + paint('尚未安装', YELLOW), '')
+    state = paint(' 运行中 ', '30;102') if active() else paint(' 已停止 ', '30;101')
     enabled = ok('systemctl', 'is-enabled', '--quiet', SERVICE)
-    return ('服务  ' + state, '自启  ' + switch_status(enabled))
+    boot = paint(' 已开启 ', '30;105') if enabled else paint(' 已关闭 ', '30;103')
+    return ('当前服务 ' + state, '开机自启 ' + boot)
 
 
 def password():
-    value = getpass.getpass(paint('  › ', CYAN) + '密码（回车随机生成）： ')
+    value = getpass.getpass(margin() + paint('  › ', CYAN) + '密码（回车随机生成）： ')
     return value or secrets.token_hex(16)
 
 
@@ -314,8 +329,18 @@ def domain_name(value):
 
 
 def set_site(config):
-    print('  默认网站  ' + paint(DEFAULT_SITE, CYAN))
-    site = ask('网站域名（回车沿用默认值）：', DEFAULT_SITE)
+    current = config.get('masquerade') or {}
+    proxy = current.get('proxy') or {}
+    note('伪装网站响应 HTTP/3 访问。')
+    note('默认域名  ' + paint(DEFAULT_SITE, CYAN))
+    if current:
+        host = urlsplit(proxy.get('url', '')).hostname
+        note('当前设置  ' + paint(host or current.get('type', '自定义'), CYAN))
+        site = ask('新域名（回车保留）：')
+        if not site:
+            return
+    else:
+        site = ask('伪装域名（回车默认）：', DEFAULT_SITE)
     site = re.sub(r'^https://', '', site).rstrip('/')
     config['masquerade'] = {'type': 'proxy', 'proxy': {
         'url': 'https://' + domain_name(site), 'rewriteHost': True}}
@@ -334,8 +359,9 @@ def set_mode(config, enabled):
 
 
 def choose_obfs(current=False):
-    print('\n  Salamander 会打乱数据包。')
-    print('  两端需使用相同的混淆密码。')
+    print()
+    note('Salamander 会打乱数据包。')
+    note('两端需使用相同的混淆密码。')
     return confirm('启用混淆？', default=current, options=(
         '开启，附带密码',
         '关闭，链接更短',
@@ -349,32 +375,89 @@ def set_obfs(config, enabled):
         config.pop('obfs', None)
 
 
-def addresses():
+def interface_ipv6():
+    """仅列出已启用网卡上的可用公网单播地址，避免将临时出口写入节点。"""
     result = []
-    for family in (4, 6):
-        p = run('curl', '-q', '-fsS', '-' + str(family), '--max-time', '6',
-                'https://ip.sb', stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    proc = run('ip', '-6', '-o', 'addr', 'show', 'up', 'scope', 'global',
+               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    if proc.returncode:
+        return result
+    skip = {'temporary', 'deprecated', 'tentative', 'dadfailed'}
+    for line in proc.stdout.decode(errors='replace').splitlines():
+        fields = line.split()
+        if len(fields) < 4 or fields[2] != 'inet6' or skip.intersection(fields[4:]):
+            continue
         try:
-            addr = ipaddress.ip_address(p.stdout.decode().strip())
-            if p.returncode == 0 and addr.version == family:
-                result.append(str(addr))
+            addr = ipaddress.IPv6Interface(fields[3]).ip
+        except ValueError:
+            continue
+        if addr.is_global and addr in ipaddress.IPv6Network('2000::/3') and str(addr) not in result:
+            result.append(str(addr))
+    return result
+
+
+def addresses():
+    result = interface_ipv6()
+    proc = run('curl', '-q', '-fsS', '-4', '--max-time', '6', 'https://ip.sb',
+               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=False)
+    if proc.returncode == 0:
+        try:
+            result.insert(0, str(ipaddress.IPv4Address(proc.stdout.decode().strip())))
         except ValueError:
             pass
     return result
 
 
+def choose_ip(family, saved, candidates, fresh):
+    label = 'IPv' + str(family)
+    note(paint(label, CYAN) + ('  回车保留，输入 - 移除' if saved else ''))
+    if saved:
+        note('当前  ' + paint(saved, GREEN))
+        if family == 6 and saved not in candidates:
+            note(paint('网卡未列出此地址，请核对。', YELLOW))
+    source = '网卡' if family == 6 else '出口'
+    for i, addr in enumerate(candidates, 1):
+        note('[{}] {}  {}'.format(i, source, addr))
+    default = saved
+    if not saved:
+        if fresh and len(candidates) == 1:
+            default = candidates[0]
+            note('回车采用 [1]，输入 - 跳过。')
+        else:
+            note('回车跳过，可手填 VPS 地址。')
+    while True:
+        raw = ask('编号或地址：' if candidates else '地址：')
+        if not raw:
+            return default
+        if raw == '-':
+            return None
+        if raw.isdecimal() and len(raw) <= 6 and 1 <= int(raw) <= len(candidates):
+            return candidates[int(raw) - 1]
+        try:
+            addr = ipaddress.ip_address(raw)
+            if addr.version == family and '%' not in raw and not addr.is_unspecified and not addr.is_multicast:
+                return str(addr)
+        except ValueError:
+            pass
+        note(paint('请填 ' + label + ' 地址或有效编号。', YELLOW))
+
+
 def choose_addresses(previous):
+    saved = {}
+    for value in previous:
+        addr = ipaddress.ip_address(value)
+        saved[addr.version] = str(addr)
     found = addresses()
-    saved = previous or found
-    print('  客户端 IP' + paint('  (多个地址用空格分隔)', DIM))
-    for addr in saved:
-        print('    ' + paint(addr, GREEN))
-    raw = ask('回车沿用，或输入新地址：' if saved else '请输入客户端 IP：')
-    ips = [str(ipaddress.ip_address(x)) for x in raw.split()] if raw else saved
+    ips = []
+    print()
+    note('节点 IP · 请对照 VPS 面板选择')
+    for family in (4, 6):
+        candidates = [addr for addr in found if ipaddress.ip_address(addr).version == family]
+        addr = choose_ip(family, saved.get(family), candidates, fresh=not previous)
+        if addr:
+            ips.append(addr)
     require(ips, '未取得有效地址，已保留现有配置')
-    require(len({ipaddress.ip_address(x).version for x in ips}) == len(ips),
-            'IPv4 和 IPv6 各填一个地址')
-    return sorted(ips, key=lambda x: ipaddress.ip_address(x).version)
+    return ips
 
 
 def read_old_state():
@@ -604,9 +687,10 @@ def issue(domain):
 
 
 def choose_short_link(config, current=False):
-    print('\n  ' + paint('自签证书', CYAN) + '  两种方式均加密。')
+    print()
+    note(paint('自签证书', CYAN) + '  两种方式均加密。')
     if config.get('obfs'):
-        print('  两种链接均保留混淆参数。')
+        note('两种链接均保留混淆参数。')
     return confirm('精简链接？', default=current, options=(
         '精简版  ' + paint('不验证身份', YELLOW),
         '完整版  核对指纹',
@@ -918,8 +1002,15 @@ def edit_share_links(config, meta):
     meta['SHORT_LINK'] = choose_short_link(config, meta.get('SHORT_LINK', False))
     if not meta['IPS']:
         meta['IPS'] = choose_addresses([])
+    files = refresh_clients(config, meta, links_only=True)
+    print('\n  ' + paint('分享链接已更新', GREEN))
+    print('  需要使用新格式时，请重新导入。')
+    print(files['url.txt'], end='')
+
+
+def refresh_clients(config, meta, links_only=False):
     files = client_files(config, meta, Path(config['tls']['cert']).read_bytes())
-    names = ('url.txt', 'url-nohop.txt')
+    names = ('url.txt', 'url-nohop.txt') if links_only else files.keys()
     with Transaction() as tx:
         tx.save_dir(CLIENT)
         tx.save(STATE, *(CLIENT / name for name in names))
@@ -927,9 +1018,7 @@ def edit_share_links(config, meta):
         for name in names:
             write(CLIENT / name, files[name])
         write(STATE, data_text(meta))
-    print('\n  ' + paint('分享链接已更新', GREEN))
-    print('  需要使用新格式时，请重新导入。')
-    print(files['url.txt'], end='')
+    return files
 
 
 def edit(tmp):
@@ -952,7 +1041,7 @@ def edit(tmp):
         ('5', '设置混淆', switch_status(obfs_enabled)),
         ('6', '切换 IPv4 优先', switch_status(ipv4_first)),
         None,
-        ('7', '修改地址或重新生成配置'),
+        ('7', '修改节点 IP / 重新生成'),
         ('8', '分享链接格式', paint(link, CYAN)),
         None,
         ('0', '退出'),
@@ -964,7 +1053,11 @@ def edit(tmp):
     elif choice == '3':
         choose_cert(config, meta, tmp)
     elif choice == '4':
+        old_site = config.get('masquerade')
         set_site(config)
+        if config.get('masquerade') == old_site:
+            note('已保留当前伪装网站。')
+            return
     elif choice == '5':
         enabled = choose_obfs(obfs_enabled)
         if enabled == obfs_enabled:
@@ -975,6 +1068,10 @@ def edit(tmp):
         set_mode(config, not ipv4_first)
     elif choice == '7':
         meta['IPS'] = choose_addresses(meta['IPS'])
+        refresh_clients(config, meta)
+        note('节点地址已更新，请重新导入链接。')
+        show()
+        return
     elif choice == '8':
         edit_share_links(config, meta)
         return
@@ -995,6 +1092,8 @@ def show():
 
 
 def manage():
+    print()
+    note('开机自启：随 VPS 自动启动。')
     action = menu('服务管理', [
         ('1', '启动服务'),
         ('2', '停止服务'),
