@@ -30,7 +30,6 @@ fi
 # 从独立文件描述符读取程序，保留标准输入给交互菜单。
 exec /usr/bin/python3 -I /dev/fd/3 3<<'PYTHON'
 import fcntl
-import getpass
 import grp
 import hashlib
 import ipaddress
@@ -216,7 +215,7 @@ def service_status():
 
 
 def password():
-    value = getpass.getpass(margin() + paint('  › ', CYAN) + '密码（回车随机生成）： ')
+    value = input(margin() + paint('  › ', CYAN) + '密码（明文，回车随机）： ')
     return value or secrets.token_hex(16)
 
 
